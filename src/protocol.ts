@@ -68,6 +68,8 @@ export type TokenTotals = {
   subagentActiveTokens: number
   /** Gross tokens including repeated cache hits. */
   totalTokens: number
+  /** Subset of gross totalTokens consumed by subagents / child sessions. */
+  subagentTotalTokens: number
   /** Ratio 0..1: cachedInputTokens / (inputTokens + cachedInputTokens + cacheWriteTokens). */
   cacheHitRate: number
   /** Average prompt context size per turn: (input + cachedInput + cacheWrite) / turnCount. */
@@ -142,6 +144,8 @@ export type HourlyBucket = {
   /** Local hour of day 0..23 */
   hour: number
   activeTokens: number
+  totalTokens: number
+  cachedInputTokens: number
   outputTokens: number
   turnCount: number
 }

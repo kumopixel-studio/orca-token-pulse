@@ -105,6 +105,7 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
   let activeTokens = 0
   let subagentActiveTokens = 0
   let totalTokens = 0
+  let subagentTotalTokens = 0
   let maxContextTokens = 0
   let contextTurnCount = 0
   let turnCount = 0
@@ -119,8 +120,11 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
     outputTokens += r.outputTokens
     reasoningTokens += r.reasoningTokens
     activeTokens += r.activeTokens
-    if (r.isSubagent) subagentActiveTokens += r.activeTokens
     totalTokens += r.totalTokens
+    if (r.isSubagent) {
+      subagentActiveTokens += r.activeTokens
+      subagentTotalTokens += r.totalTokens
+    }
 
     if (r.source === 'archived-ledger') {
       const peakCtx = r.archivedMaxContextTokens ?? 0
@@ -154,6 +158,7 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
     activeTokens,
     subagentActiveTokens,
     totalTokens,
+    subagentTotalTokens,
     cacheHitRate,
     avgContextTokens,
     maxContextTokens,
@@ -517,6 +522,8 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   const hourly: HourlyBucket[] = Array.from({ length: 24 }, (_, hour) => ({
     hour,
     activeTokens: 0,
+    totalTokens: 0,
+    cachedInputTokens: 0,
     outputTokens: 0,
     turnCount: 0
   }))
@@ -525,6 +532,8 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     const bucket = hourly[hr]
     if (bucket) {
       bucket.activeTokens += r.activeTokens
+      bucket.totalTokens += r.totalTokens
+      bucket.cachedInputTokens += r.cachedInputTokens
       bucket.outputTokens += r.outputTokens
       bucket.turnCount += r.archivedTurnCount && r.archivedTurnCount > 0 ? r.archivedTurnCount : 1
     }

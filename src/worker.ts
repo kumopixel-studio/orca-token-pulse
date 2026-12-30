@@ -624,7 +624,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         const targetRange = activePanelRange ?? config.defaultRange
         const { snapshot } = await buildSnapshotForRange(targetRange)
         orca.panels.post('pulse.command', { commandId: 'token-pulse.showSummary' })
-        return `${formatTokPerSec(snapshot.throughput.avgOutputTokPerSec)}（中位 ${snapshot.throughput.p50OutputTokPerSec.toFixed(1)} · P95 ${snapshot.throughput.p95OutputTokPerSec.toFixed(1)}）｜ 今日实际 ${formatCompactTokens(snapshot.todayTotals.activeTokens)} · ${formatRangeLabel(snapshot.range)}实际 ${formatCompactTokens(snapshot.totals.activeTokens)}（缓存复用 ${formatCompactTokens(snapshot.totals.cachedInputTokens)}）`
+        return `${formatTokPerSec(snapshot.throughput.avgOutputTokPerSec)}（中位 ${snapshot.throughput.p50OutputTokPerSec.toFixed(1)} · P95 ${snapshot.throughput.p95OutputTokPerSec.toFixed(1)}）｜ 今日实际 ${formatCompactTokens(snapshot.todayTotals.activeTokens)}（含缓存总吞吐 ${formatCompactTokens(snapshot.todayTotals.totalTokens)}）· ${formatRangeLabel(snapshot.range)}实际 ${formatCompactTokens(snapshot.totals.activeTokens)} / 总吞吐 ${formatCompactTokens(snapshot.totals.totalTokens)}（缓存复用 ${formatCompactTokens(snapshot.totals.cachedInputTokens)}）`
       })
     )
 

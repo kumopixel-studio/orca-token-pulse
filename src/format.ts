@@ -58,9 +58,10 @@ export function buildStatusBarPayload(
   if (text.length > 62) text = text.slice(0, 62)
 
   const todayCache = snapshot.todayTotals.cachedInputTokens
+  const todayGross = snapshot.todayTotals.totalTokens
   const tooltip = [
     `均值 ${tp.avgOutputTokPerSec.toFixed(1)} tok/s · P95 ${tp.p95OutputTokPerSec.toFixed(1)} tok/s`,
-    `今日实际消耗 ${formatCompactTokens(todayActive)} (输出 ${formatCompactTokens(snapshot.todayTotals.outputTokens)})`,
+    `今日实际 ${formatCompactTokens(todayActive)} · 总吞吐 ${formatCompactTokens(todayGross)}`,
     todayCache > 0 ? `缓存复用 ${formatCompactTokens(todayCache)}` : `${snapshot.agents.length} Agents`
   ]
     .join(' · ')

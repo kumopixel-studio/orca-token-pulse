@@ -39,6 +39,7 @@
   const state = {
     range: '7d',
     tab: 'agents', // 'agents' | 'projects' | 'models' | 'daily' | 'sessions'
+    tokenBasis: 'total', // 'total' (总吞吐含缓存) | 'active' (实际新增消耗)
     modelSort: 'tokens',
     sessionQuery: '',
     drawerOpen: false,
@@ -103,6 +104,7 @@
     return [
       snap.range,
       snap.totals.activeTokens,
+      snap.totals.totalTokens,
       snap.totals.cachedInputTokens,
       snap.totals.turnCount,
       snap.throughput.avgOutputTokPerSec,
@@ -110,6 +112,23 @@
       (snap.projects || []).length,
       (snap.sources || []).map((s) => `${s.id}:${s.enabled}:${s.recordCount}`).join(',')
     ].join('|')
+  }
+
+  function isTotalBasis() {
+    return state.tokenBasis === 'total'
+  }
+
+  function pickBasisTokens(obj) {
+    if (!obj) return 0
+    return isTotalBasis() ? obj.totalTokens || 0 : obj.activeTokens || 0
+  }
+
+  function setTokenBasis(nextBasis) {
+    if (nextBasis !== 'active' && nextBasis !== 'total') return
+    if (state.tokenBasis === nextBasis) return
+    state.tokenBasis = nextBasis
+    saveUiPrefs()
+    render()
   }
 
   function el(tag, attrs, children) {
@@ -164,6 +183,7 @@
         .set('pulse.uiPrefs', {
           range: state.range,
           tab: state.tab,
+          tokenBasis: state.tokenBasis,
           modelSort: state.modelSort
         })
         .catch(() => {})
@@ -473,13 +493,22 @@
     const tot = snap.totals
     const periodLabel = RANGE_LABELS[snap.range] || snap.range
     const todayAct = snap.todayTotals.activeTokens
-    const activeDenom = Math.max(1, tot.activeTokens)
-    const outPct = Math.max(tot.outputTokens > 0 ? 4 : 0, (tot.outputTokens / activeDenom) * 100)
+    const todayGross = snap.todayTotals.totalTokens
+    const showGross = isTotalBasis()
+
+    const denom = Math.max(1, showGross ? tot.totalTokens : tot.activeTokens)
+    const outPct = Math.max(tot.outputTokens > 0 ? 3.5 : 0, (tot.outputTokens / denom) * 100)
     const writePct = Math.max(
-      tot.cacheWriteTokens > 0 ? 3 : 0,
-      (tot.cacheWriteTokens / activeDenom) * 100
+      tot.cacheWriteTokens > 0 ? 2.5 : 0,
+      (tot.cacheWriteTokens / denom) * 100
     )
-    const inPct = Math.max(0, 100 - outPct - writePct)
+    const cachePct = showGross
+      ? Math.max(tot.cachedInputTokens > 0 ? 4 : 0, (tot.cachedInputTokens / denom) * 100)
+      : 0
+    const inPct = Math.max(
+      tot.inputTokens > 0 ? 2.5 : 0,
+      Math.max(0, 100 - outPct - writePct - cachePct)
+    )
 
     const thinkingText =
       tot.reasoningTokens > 0 && tot.reasoningShare > 0
@@ -491,53 +520,100 @@
         ? `${fmtTok(tot.avgContextTokens)} / ${fmtTok(tot.maxContextTokens)}`
         : '—'
 
-    const hasSubagent = tot.subagentActiveTokens > 0 && tot.activeTokens > 0
+    const subTokens = showGross
+      ? tot.subagentTotalTokens || tot.subagentActiveTokens || 0
+      : tot.subagentActiveTokens || 0
+    const subDenom = showGross ? tot.totalTokens : tot.activeTokens
+    const hasSubagent = subTokens > 0 && subDenom > 0
     const sixthKey = hasSubagent ? '子 Agent' : '单轮均输出'
     const sixthVal = hasSubagent
-      ? `${fmtTok(tot.subagentActiveTokens)} (${fmtPct(tot.subagentActiveTokens / tot.activeTokens)})`
+      ? `${fmtTok(subTokens)} (${fmtPct(subTokens / subDenom)})`
       : tot.turnCount > 0
         ? fmtTok(Math.round(tot.outputTokens / tot.turnCount))
         : '0'
 
     const consumptionHeading =
       snap.range === 'all' && snap.earliestTimestampMs
-        ? `实际消耗 Token · 全部 (${fmtYmd(snap.earliestTimestampMs)} 起)`
-        : `实际消耗 Token · ${periodLabel}`
+        ? `Token 用量 · 全部 (${fmtYmd(snap.earliestTimestampMs)} 起)`
+        : `Token 用量 · ${periodLabel}`
 
-    return el('section', { className: 'card' }, [
-      el('div', { className: 'card-top' }, [
-        el(
-          'div',
-          {
-            className: 'label-row',
-            title: '实际消耗 = 新增输入 + 缓存写入 + 模型生成输出（不含上下文缓存重复命中）'
-          },
-          [el('span', { textContent: consumptionHeading })]
-        ),
-        snap.range !== 'today'
-          ? el('span', {
-              className: 'tag',
-              textContent: `今日 ${fmtTok(todayAct)}`
-            })
-          : null
-      ]),
-      el('div', { className: 'hero-row' }, [
-        el('div', { className: 'hero-main' }, [
-          el('span', { className: 'hero-num', textContent: fmtTok(tot.activeTokens) }),
+    const basisToggle = el('div', { className: 'seg', role: 'tablist', 'aria-label': '统计口径' }, [
+      el('button', {
+        type: 'button',
+        className: 'seg-btn' + (showGross ? ' active' : ''),
+        title: '按含缓存复用的总吞吐 Token 排序展示',
+        textContent: '含缓存',
+        onclick: () => setTokenBasis('total')
+      }),
+      el('button', {
+        type: 'button',
+        className: 'seg-btn' + (!showGross ? ' active' : ''),
+        title: '按去重后的实际新增消耗（新输入+缓存写入+输出）排序展示',
+        textContent: '实际',
+        onclick: () => setTokenBasis('active')
+      })
+    ])
+
+    const grossBox = el(
+      'button',
+      {
+        type: 'button',
+        className: 'dual-box' + (showGross ? ' active' : ''),
+        title: '总吞吐 = 实际新增消耗 + 上下文缓存复用（多轮命中缓存按 API 约 1~2 折计费）',
+        onclick: () => setTokenBasis('total')
+      },
+      [
+        el('div', { className: 'dual-box-top' }, [
+          el('span', { textContent: '总吞吐(含缓存)' }),
           tot.cacheHitRate > 0
             ? el('span', {
                 className: 'tag tag-green',
-                title: `上下文缓存复用 ${fmtTok(tot.cachedInputTokens)} Tokens`,
-                textContent: `缓存命中 ${fmtPct(tot.cacheHitRate)}`
+                textContent: `命中 ${fmtPct(tot.cacheHitRate)}`
               })
             : null
         ]),
-        el('span', {
-          className: 'meta-note mono',
+        el('div', { className: 'dual-num', textContent: fmtTok(tot.totalTokens) }),
+        el('div', {
+          className: 'dual-sub',
+          style: 'color:var(--tp-green)',
+          textContent:
+            snap.range !== 'today' && todayGross > 0
+              ? `缓存 ${fmtTok(tot.cachedInputTokens)} · 今 ${fmtTok(todayGross)}`
+              : `缓存复用 ${fmtTok(tot.cachedInputTokens)}`
+        })
+      ]
+    )
+
+    const activeBox = el(
+      'button',
+      {
+        type: 'button',
+        className: 'dual-box' + (!showGross ? ' active' : ''),
+        title: '实际新增消耗 = 新增输入 + 缓存写入 + 生成输出（不含重复命中的历史上下文缓存）',
+        onclick: () => setTokenBasis('active')
+      },
+      [
+        el('div', { className: 'dual-box-top' }, [
+          el('span', { textContent: '实际新增消耗' }),
+          snap.range !== 'today'
+            ? el('span', { className: 'mono', textContent: `今 ${fmtTok(todayAct)}` })
+            : null
+        ]),
+        el('div', { className: 'dual-num', textContent: fmtTok(tot.activeTokens) }),
+        el('div', {
+          className: 'dual-sub',
           textContent: `${tot.sessionCount} 会话 · ${fmtTok(tot.turnCount)} 轮`
         })
+      ]
+    )
+
+    return el('section', { className: 'card' }, [
+      el('div', { className: 'card-top' }, [
+        el('div', { className: 'label-row' }, [el('span', { textContent: consumptionHeading })]),
+        basisToggle
       ]),
-      tot.activeTokens > 0
+      el('div', { className: 'dual-hero' }, [grossBox, activeBox]),
+      tot.totalTokens > 0
         ? el('div', { className: 'comp-track' }, [
             outPct > 0
               ? el('div', {
@@ -558,6 +634,13 @@
                   className: 'comp-seg',
                   title: `缓存写入 ${fmtTok(tot.cacheWriteTokens)}`,
                   style: `width:${writePct.toFixed(1)}%;background:#f59e0b`
+                })
+              : null,
+            cachePct > 0
+              ? el('div', {
+                  className: 'comp-seg',
+                  title: `缓存复用 ${fmtTok(tot.cachedInputTokens)}`,
+                  style: `width:${cachePct.toFixed(1)}%;background:var(--tp-green)`
                 })
               : null
           ])
@@ -606,12 +689,23 @@
     if (!snap.agents || snap.agents.length === 0) {
       return el('div', { className: 'empty-box', textContent: '当前周期内暂无 Agent 记录' })
     }
+    const showGross = isTotalBasis()
+    const sorted = [...snap.agents].sort(
+      (a, b) => pickBasisTokens(b.totals) - pickBasisTokens(a.totals)
+    )
+    const totalPool = Math.max(1, pickBasisTokens(snap.totals))
+
     return el(
       'div',
       { className: 'list' },
-      snap.agents.map((a, idx) => {
+      sorted.map((a, idx) => {
         const color = colorForAgent(a.agent, idx)
-        const pct = Math.min(100, Math.max(2, a.shareRatio * 100))
+        const primaryVal = pickBasisTokens(a.totals)
+        const pct = Math.min(100, Math.max(2, (primaryVal / totalPool) * 100))
+        const subDesc = showGross
+          ? `实际 ${fmtTok(a.totals.activeTokens)} · 缓存复用 ${fmtTok(a.totals.cachedInputTokens)}`
+          : `含缓存 ${fmtTok(a.totals.totalTokens)} · 输出 ${fmtTok(a.totals.outputTokens)}`
+
         return el('div', { className: 'item-card' }, [
           el('div', { className: 'item-head' }, [
             el('div', { className: 'item-title' }, [
@@ -625,7 +719,7 @@
                     textContent: `${fmtRateNum(a.avgOutputTokPerSec)} tok/s`
                   })
                 : null,
-              el('span', { className: 'item-primary', textContent: fmtTok(a.totals.activeTokens) })
+              el('span', { className: 'item-primary', textContent: fmtTok(primaryVal) })
             ])
           ]),
           el('div', { className: 'slim-track' }, [
@@ -635,9 +729,7 @@
             })
           ]),
           el('div', { className: 'item-sub' }, [
-            el('span', {
-              textContent: `输出 ${fmtTok(a.totals.outputTokens)} · 缓存复用 ${fmtTok(a.totals.cachedInputTokens)}`
-            }),
+            el('span', { textContent: subDesc }),
             el('span', { className: 'mono', textContent: `${a.totals.sessionCount} 会话` })
           ])
         ])
@@ -650,19 +742,26 @@
     if (projects.length === 0) {
       return el('div', { className: 'empty-box', textContent: '当前周期内暂未识别到关联工作区项目' })
     }
-    let maxAct = 1
-    for (const p of projects) {
-      if (p.totals.activeTokens > maxAct) maxAct = p.totals.activeTokens
+    const showGross = isTotalBasis()
+    const sorted = [...projects].sort(
+      (a, b) => pickBasisTokens(b.totals) - pickBasisTokens(a.totals)
+    )
+    let maxVal = 1
+    for (const p of sorted) {
+      const v = pickBasisTokens(p.totals)
+      if (v > maxVal) maxVal = v
     }
 
     return el(
       'div',
       { className: 'list' },
-      projects.slice(0, 30).map((p, idx) => {
+      sorted.slice(0, 30).map((p, idx) => {
         const color = FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
-        const pct = Math.min(100, Math.max(2, (p.totals.activeTokens / maxAct) * 100))
-        const ctxNote =
-          p.totals.maxContextTokens > 0 ? ` · 峰上下文 ${fmtTok(p.totals.maxContextTokens)}` : ''
+        const primaryVal = pickBasisTokens(p.totals)
+        const pct = Math.min(100, Math.max(2, (primaryVal / maxVal) * 100))
+        const altNote = showGross
+          ? ` · 实际 ${fmtTok(p.totals.activeTokens)}`
+          : ` · 含缓存 ${fmtTok(p.totals.totalTokens)}`
         return el('div', { className: 'item-card' }, [
           el('div', { className: 'item-head' }, [
             el('div', { className: 'item-title', title: p.project }, [
@@ -676,7 +775,7 @@
                     textContent: `${fmtRateNum(p.avgOutputTokPerSec)} tok/s`
                   })
                 : null,
-              el('span', { className: 'item-primary', textContent: fmtTok(p.totals.activeTokens) })
+              el('span', { className: 'item-primary', textContent: fmtTok(primaryVal) })
             ])
           ]),
           el('div', { className: 'slim-track' }, [
@@ -688,7 +787,7 @@
           el('div', { className: 'item-sub' }, [
             el('span', {
               style: 'overflow:hidden;text-overflow:ellipsis',
-              textContent: `${p.agents.join(' · ')}${ctxNote}`
+              textContent: `${p.agents.join(' · ')}${altNote}`
             }),
             el('span', { className: 'mono', textContent: `${p.totals.sessionCount} 会话` })
           ])
@@ -701,17 +800,17 @@
     if (!snap.models || snap.models.length === 0) {
       return el('div', { className: 'empty-box', textContent: '当前周期内暂无模型记录' })
     }
-
+    const showGross = isTotalBasis()
     const list = [...snap.models]
     if (state.modelSort === 'speed') {
       list.sort((a, b) => b.avgOutputTokPerSec - a.avgOutputTokPerSec)
     } else {
-      list.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
+      list.sort((a, b) => pickBasisTokens(b.totals) - pickBasisTokens(a.totals))
     }
 
     let maxMetric = 1
     for (const m of list) {
-      const val = state.modelSort === 'speed' ? m.avgOutputTokPerSec : m.totals.activeTokens
+      const val = state.modelSort === 'speed' ? m.avgOutputTokPerSec : pickBasisTokens(m.totals)
       if (val > maxMetric) maxMetric = val
     }
 
@@ -721,7 +820,7 @@
         el('button', {
           type: 'button',
           className: 'seg-btn' + (state.modelSort === 'tokens' ? ' active' : ''),
-          textContent: '按消耗',
+          textContent: showGross ? '按总吞吐' : '按实际消耗',
           onclick: () => {
             state.modelSort = 'tokens'
             saveUiPrefs()
@@ -742,12 +841,16 @@
     ])
 
     const cards = list.slice(0, 25).map((m, idx) => {
-      const val = state.modelSort === 'speed' ? m.avgOutputTokPerSec : m.totals.activeTokens
+      const primaryTok = pickBasisTokens(m.totals)
+      const val = state.modelSort === 'speed' ? m.avgOutputTokPerSec : primaryTok
       const pct = Math.min(100, Math.max(2, (val / maxMetric) * 100))
       const barColor =
         state.modelSort === 'speed'
           ? 'var(--tp-green)'
           : FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
+      const altLabel = showGross
+        ? `实际 ${fmtTok(m.totals.activeTokens)}`
+        : `含缓存 ${fmtTok(m.totals.totalTokens)}`
 
       return el('div', { className: 'item-card' }, [
         el('div', { className: 'item-head' }, [
@@ -761,7 +864,7 @@
                   textContent: `${fmtRateNum(m.avgOutputTokPerSec)} tok/s`
                 })
               : null,
-            el('span', { className: 'item-primary', textContent: fmtTok(m.totals.activeTokens) })
+            el('span', { className: 'item-primary', textContent: fmtTok(primaryTok) })
           ])
         ]),
         el('div', { className: 'slim-track' }, [
@@ -776,8 +879,8 @@
             className: 'mono',
             textContent:
               m.p95OutputTokPerSec > 0
-                ? `P95 ${fmtRateNum(m.p95OutputTokPerSec)} · 输出 ${fmtTok(m.totals.outputTokens)}`
-                : `输出 ${fmtTok(m.totals.outputTokens)}`
+                ? `P95 ${fmtRateNum(m.p95OutputTokPerSec)} · ${altLabel}`
+                : altLabel
           })
         ])
       ])
@@ -788,11 +891,16 @@
 
   function renderHourlyCard(snap) {
     const hourly = snap.hourly || []
+    const showGross = isTotalBasis()
+    const valOf = (h) =>
+      showGross ? (typeof h.totalTokens === 'number' ? h.totalTokens : h.activeTokens) : h.activeTokens
+
     let maxHr = 0
     let peakHour = 0
     for (const h of hourly) {
-      if (h.activeTokens > maxHr) {
-        maxHr = h.activeTokens
+      const v = valOf(h)
+      if (v > maxHr) {
+        maxHr = v
         peakHour = h.hour
       }
     }
@@ -808,13 +916,14 @@
     const defaultIdx =
       state.selectedHourIdx >= 0 && state.selectedHourIdx < 24 ? state.selectedHourIdx : peakHour
     const selH = hourly[defaultIdx] || hourly[peakHour]
+    const basisWord = showGross ? '总吞吐' : '实际'
 
     const fmtHourSpan = (hr) =>
       `${String(hr).padStart(2, '0')}:00–${String((hr + 1) % 24).padStart(2, '0')}:00`
 
     const hrLeft = el('span', {
       className: 'mono',
-      textContent: `${fmtHourSpan(selH.hour)} · 实际 ${fmtTok(selH.activeTokens)}`
+      textContent: `${fmtHourSpan(selH.hour)} · ${basisWord} ${fmtTok(valOf(selH))}`
     })
     const hrRight = el('span', {
       className: 'mono',
@@ -822,7 +931,8 @@
     })
 
     const rects = hourly.map((b, i) => {
-      const h = b.activeTokens > 0 ? Math.max(3, (b.activeTokens / maxHr) * (H - padY * 2)) : 1.5
+      const v = valOf(b)
+      const h = v > 0 ? Math.max(3, (v / maxHr) * (H - padY * 2)) : 1.5
       const x = padX + i * slotW + (slotW - barW) / 2
       const y = H - padY - h
       const rect = svgEl('rect', {
@@ -832,17 +942,17 @@
         height: h.toFixed(1),
         rx: '1.5',
         fill: 'var(--tp-green)',
-        'fill-opacity': i === defaultIdx ? '0.95' : b.activeTokens > 0 ? '0.45' : '0.12',
+        'fill-opacity': i === defaultIdx ? '0.95' : v > 0 ? '0.45' : '0.12',
         style: 'cursor:pointer'
       })
       rect.addEventListener('mouseenter', () => {
         state.selectedHourIdx = i
-        hrLeft.textContent = `${fmtHourSpan(b.hour)} · 实际 ${fmtTok(b.activeTokens)}`
+        hrLeft.textContent = `${fmtHourSpan(b.hour)} · ${basisWord} ${fmtTok(valOf(b))}`
         hrRight.textContent = `输出 ${fmtTok(b.outputTokens)} · ${fmtTok(b.turnCount)} 轮`
         rects.forEach((r, idx) =>
           r.setAttribute(
             'fill-opacity',
-            idx === i ? '0.95' : hourly[idx].activeTokens > 0 ? '0.45' : '0.12'
+            idx === i ? '0.95' : valOf(hourly[idx]) > 0 ? '0.45' : '0.12'
           )
         )
       })
@@ -869,17 +979,20 @@
     if (days.length === 0) {
       return el('div', { className: 'empty-box', textContent: '当前周期内暂无趋势数据' })
     }
+    const showGross = isTotalBasis()
+    const valOf = (d) => (showGross ? d.totalTokens : d.activeTokens)
+    const basisWord = showGross ? '总吞吐' : '实际'
 
     const recentDays = days.slice(-21)
-    let maxAct = 1
-    let sumAct = 0
+    let maxVal = 1
+    let sumVal = 0
     for (const d of days) {
-      sumAct += d.activeTokens
+      sumVal += valOf(d)
     }
     for (const d of recentDays) {
-      if (d.activeTokens > maxAct) maxAct = d.activeTokens
+      if (valOf(d) > maxVal) maxVal = valOf(d)
     }
-    const dailyAvg = Math.round(sumAct / days.length)
+    const dailyAvg = Math.round(sumVal / days.length)
 
     const W = 340
     const H = 76
@@ -898,17 +1011,19 @@
 
     const readoutLeft = el('span', {
       className: 'mono',
-      textContent: selDay ? `${selDay.date} · 实际 ${fmtTok(selDay.activeTokens)}` : ''
+      textContent: selDay ? `${selDay.date} · ${basisWord} ${fmtTok(valOf(selDay))}` : ''
     })
     const readoutRight = el('span', {
       className: 'mono',
       textContent: selDay
-        ? `输出 ${fmtTok(selDay.outputTokens)} · ${fmtRateNum(selDay.avgOutputTokPerSec)} tok/s`
+        ? showGross
+          ? `实际 ${fmtTok(selDay.activeTokens)} · ${fmtRateNum(selDay.avgOutputTokPerSec)} tok/s`
+          : `缓存 ${fmtTok(selDay.cachedInputTokens)} · ${fmtRateNum(selDay.avgOutputTokPerSec)} tok/s`
         : ''
     })
 
     const rects = recentDays.map((d, i) => {
-      const h = Math.max(3, (d.activeTokens / maxAct) * plotH)
+      const h = Math.max(3, (valOf(d) / maxVal) * plotH)
       const x = padX + i * slotW + (slotW - barW) / 2
       const y = padY + plotH - h
       const rect = svgEl('rect', {
@@ -923,8 +1038,10 @@
       })
       rect.addEventListener('mouseenter', () => {
         state.selectedDayIdx = i
-        readoutLeft.textContent = `${d.date} · 实际 ${fmtTok(d.activeTokens)}`
-        readoutRight.textContent = `输出 ${fmtTok(d.outputTokens)} · ${fmtRateNum(d.avgOutputTokPerSec)} tok/s`
+        readoutLeft.textContent = `${d.date} · ${basisWord} ${fmtTok(valOf(d))}`
+        readoutRight.textContent = showGross
+          ? `实际 ${fmtTok(d.activeTokens)} · ${fmtRateNum(d.avgOutputTokPerSec)} tok/s`
+          : `缓存 ${fmtTok(d.cachedInputTokens)} · ${fmtRateNum(d.avgOutputTokPerSec)} tok/s`
         rects.forEach((r, idx) => r.setAttribute('fill-opacity', idx === i ? '0.95' : '0.42'))
       })
       return rect
@@ -932,7 +1049,10 @@
 
     const chartCard = el('div', { className: 'card' }, [
       el('div', { className: 'card-top' }, [
-        el('span', { className: 'label-row', textContent: '按日实际消耗趋势' }),
+        el('span', {
+          className: 'label-row',
+          textContent: showGross ? '按日总吞吐趋势 (含缓存)' : '按日实际新增消耗趋势'
+        }),
         el('span', { className: 'meta-note mono', textContent: `日均 ${fmtTok(dailyAvg)}` })
       ]),
       el('div', { className: 'chart-box', style: 'height:76px' }, [
@@ -957,12 +1077,14 @@
                     textContent: `${fmtRateNum(d.avgOutputTokPerSec)} tok/s`
                   })
                 : null,
-              el('span', { className: 'item-primary', textContent: fmtTok(d.activeTokens) })
+              el('span', { className: 'item-primary', textContent: fmtTok(valOf(d)) })
             ])
           ]),
           el('div', { className: 'item-sub' }, [
             el('span', {
-              textContent: `输出 ${fmtTok(d.outputTokens)} · 缓存复用 ${fmtTok(d.cachedInputTokens)}`
+              textContent: showGross
+                ? `实际 ${fmtTok(d.activeTokens)} · 缓存复用 ${fmtTok(d.cachedInputTokens)}`
+                : `含缓存 ${fmtTok(d.totalTokens)} · 输出 ${fmtTok(d.outputTokens)}`
             }),
             el('span', { className: 'mono', textContent: `${d.turnCount} 轮` })
           ])
@@ -1009,6 +1131,7 @@
       return el('div', { className: 'empty-box', textContent: '无匹配会话记录' })
     }
 
+    const showGross = isTotalBasis()
     return el(
       'div',
       { className: 'list' },
@@ -1017,6 +1140,8 @@
         if (s.project) titleParts.push(s.project)
         if (s.environment === 'wsl') titleParts.push('WSL')
         const ctxNote = s.maxContextTokens > 0 ? ` · ctx ${fmtTok(s.maxContextTokens)}` : ''
+        const primaryVal = showGross ? s.totalTokens : s.activeTokens
+        const altNote = showGross ? ` · 实 ${fmtTok(s.activeTokens)}` : s.cachedInputTokens > 0 ? ` · 缓 ${fmtTok(s.cachedInputTokens)}` : ''
 
         return el('div', { className: 'item-card' }, [
           el('div', { className: 'item-head' }, [
@@ -1037,14 +1162,14 @@
                     textContent: `${fmtRateNum(s.avgOutputTokPerSec)} tok/s`
                   })
                 : null,
-              el('span', { className: 'item-primary', textContent: fmtTok(s.activeTokens) })
+              el('span', { className: 'item-primary', textContent: fmtTok(primaryVal) })
             ])
           ]),
           el('div', { className: 'item-sub' }, [
             el('span', {
               className: 'mono',
               style: 'overflow:hidden;text-overflow:ellipsis',
-              textContent: `${s.model}${ctxNote}`
+              textContent: `${s.model}${altNote}${ctxNote}`
             }),
             el('span', {
               className: 'mono',
@@ -1177,7 +1302,7 @@
         root.appendChild(
           el('div', { className: 'footer-line' }, [
             el('span', { textContent: `含 WSL 子系统 ${wslEnv.sessionCount} 会话` }),
-            el('span', { className: 'mono', textContent: fmtTok(wslEnv.activeTokens) })
+            el('span', { className: 'mono', textContent: fmtTok(pickBasisTokens(wslEnv)) })
           ])
         )
       }
@@ -1211,6 +1336,9 @@
         state.cacheByRange[targetRange] = snap
         state.snapshot = snap
         state.loading = false
+        if (typeof orca !== 'undefined' && orca.storage) {
+          void orca.storage.set('pulse.cachedUiSnap.' + targetRange, snap).catch(() => {})
+        }
         if (forceRescan) {
           state.selectedDayIdx = -1
           state.selectedHourIdx = -1
@@ -1362,9 +1490,18 @@
           ) {
             state.tab = prefs.tab
           }
+          if (prefs.tokenBasis === 'total' || prefs.tokenBasis === 'active') {
+            state.tokenBasis = prefs.tokenBasis
+          }
           if (prefs.modelSort === 'tokens' || prefs.modelSort === 'speed') {
             state.modelSort = prefs.modelSort
           }
+        }
+        const warmSnap = await orca.storage.get('pulse.cachedUiSnap.' + state.range)
+        if (warmSnap && typeof warmSnap === 'object' && warmSnap.totals && !state.snapshot) {
+          state.snapshot = warmSnap
+          state.cacheByRange[state.range] = warmSnap
+          state.loading = false
         }
       } catch {
         // ignore
