@@ -70,7 +70,7 @@ const MAX_READ_BYTES = 24 * 1024 * 1024
 
 export const DEFAULT_PULSE_SETTINGS: PulseSettingsConfig = {
   defaultRange: '7d',
-  refreshIntervalSeconds: 5,
+  refreshIntervalSeconds: 30,
   statusBarMode: 'both',
   enableClaudeCode: true,
   enableCodex: true,

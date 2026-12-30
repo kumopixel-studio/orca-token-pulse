@@ -1,6 +1,6 @@
-// Out-of-process trusted-worker for Token Pulse v2.
-// Coordinates incremental multi-agent scanning, live tok/s window tracking,
-// restrained Orca-native status bar updates, and typed RPC handlers for the HTML/SVG panel.
+// Out-of-process trusted-worker for Token Pulse v2.1.
+// Separates disk scanning (cached with TTL) from range aggregation (<1ms in memory),
+// so switching top-bar ranges (今日 / 7天 / 30天 / 全部) is instantaneous and race-free.
 
 import type { Activate, Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
@@ -12,12 +12,13 @@ import {
 import type {
   PulseSettingsConfig,
   PulseSnapshot,
-  TimeRangeKey
+  SourceAuditItem,
+  TimeRangeKey,
+  UsageTurnRecord
 } from './protocol'
 import {
   buildPulseSnapshot,
   formatSnapshotCsv,
-  type LiveTokenDeltaSample,
   type OrcaHistorySessionInput
 } from './scanner/aggregator'
 import {
@@ -29,10 +30,22 @@ import {
 export const STORAGE_PEAK_RESET_KEY = 'pulse.peakResetAtMs'
 export const STORAGE_MOCK_SNAPSHOT_KEY = 'pulse.mockSnapshot'
 
+const SCAN_CACHE_TTL_MS = 25_000
+
 export type WorkerDeps = {
   scannerOverrides?: ScannerRootOverrides
   now?: () => number
   disableBackgroundTimer?: boolean
+}
+
+type CachedRawDataset = {
+  scannedAtMs: number
+  configSignature: string
+  records: UsageTurnRecord[]
+  sources: SourceAuditItem[]
+  orcaSessions: OrcaHistorySessionInput[]
+  scanDurationMs: number
+  dataFingerprint: string
 }
 
 let activeStopHook: (() => void) | null = null
@@ -53,7 +66,7 @@ function parseSettings(raw: Record<string, unknown> | null | undefined): PulseSe
 
   const intervalNum =
     typeof s.refreshIntervalSeconds === 'number' && Number.isFinite(s.refreshIntervalSeconds)
-      ? Math.min(120, Math.max(3, Math.round(s.refreshIntervalSeconds)))
+      ? Math.min(300, Math.max(10, Math.round(s.refreshIntervalSeconds)))
       : DEFAULT_PULSE_SETTINGS.refreshIntervalSeconds
 
   const boolOr = (val: unknown, fallback: boolean) =>
@@ -75,6 +88,37 @@ function parseSettings(raw: Record<string, unknown> | null | undefined): PulseSe
   }
 }
 
+function buildConfigSignature(c: PulseSettingsConfig): string {
+  return [
+    c.enableClaudeCode,
+    c.enableCodex,
+    c.enableGeminiAntigravity,
+    c.enableOpenCode,
+    c.enablePi,
+    c.enableVsCodeAgents,
+    c.enableWslScan,
+    c.enableOrcaHistoryFallback,
+    c.customOtelJsonlDir
+  ].join('|')
+}
+
+function computeDataFingerprint(
+  records: readonly UsageTurnRecord[],
+  orcaSessions: readonly OrcaHistorySessionInput[]
+): string {
+  let latestTs = 0
+  let sumAct = 0
+  for (const r of records) {
+    sumAct += r.activeTokens
+    if (r.timestampMs > latestTs) latestTs = r.timestampMs
+  }
+  let sumOrca = 0
+  for (const s of orcaSessions) {
+    sumOrca += s.totalTokens
+  }
+  return `${records.length}:${sumAct}:${latestTs}:${orcaSessions.length}:${sumOrca}`
+}
+
 export function createActivate(deps: WorkerDeps = {}): Activate {
   return function activate(orca: OrcaWorkerApi): void {
     activeStopHook?.()
@@ -83,14 +127,11 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
     const scanner = new TokenPulseScanner(deps.scannerOverrides)
     const disposables: Disposable[] = []
 
-    let currentRange: TimeRangeKey | null = null
-    let lastSnapshot: PulseSnapshot | null = null
+    let activePanelRange: TimeRangeKey | null = null
+    let cachedDataset: CachedRawDataset | null = null
+    let lastBroadcastFingerprint = ''
     let pollTimer: ReturnType<typeof setInterval> | null = null
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null
     let currentIntervalSec = DEFAULT_PULSE_SETTINGS.refreshIntervalSeconds
-
-    const prevOrcaSessionTokens = new Map<string, { tokens: number; atMs: number }>()
-    const liveDeltaSamples: LiveTokenDeltaSample[] = []
 
     const hasCap = (cap: string): boolean => orca.grantedCapabilities.includes(cap)
 
@@ -130,96 +171,25 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       return null
     }
 
-    async function queryOrcaLiveState(nowMs: number): Promise<{
-      orcaSessions: OrcaHistorySessionInput[]
-      orcaLiveAgents: {
-        working: number
-        waiting: number
-        total: number
-        focusedWorkspace: string | null
-        workingByAgent: Record<string, number>
+    async function queryOrcaHistorySessions(
+      enabled: boolean
+    ): Promise<OrcaHistorySessionInput[]> {
+      if (!enabled || !hasCap('history:read') || !orca.host.has('agent.listSessions')) {
+        return []
       }
-    }> {
-      let focusedWorkspace: string | null = null
-      if (hasCap('workspace:read') && orca.host.has('workspace.readContext')) {
-        try {
-          const ctx = await orca.host.call('workspace.readContext')
-          if (ctx) {
-            focusedWorkspace = ctx.displayName || ctx.branch || null
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      let working = 0
-      let waiting = 0
-      let total = 0
-      const workingByAgent: Record<string, number> = {}
-      if (hasCap('agent:read') && orca.host.has('agents.list')) {
-        try {
-          const res = await orca.host.call('agents.list')
-          total = res.agents.length
-          for (const a of res.agents) {
-            const agentKey = (a.agent || 'unknown').toLowerCase()
-            if (a.state === 'working') {
-              working++
-              workingByAgent[agentKey] = (workingByAgent[agentKey] ?? 0) + 1
-            } else if (a.state === 'blocked' || a.state === 'waiting') {
-              waiting++
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      const orcaSessions: OrcaHistorySessionInput[] = []
-      if (hasCap('history:read') && orca.host.has('agent.listSessions')) {
-        try {
-          const res = await orca.host.call('agent.listSessions', { limit: 200 })
-          for (const s of res.sessions) {
-            orcaSessions.push({
-              sessionId: s.sessionId,
-              agent: s.agent,
-              hostId: s.hostId,
-              createdAt: s.createdAt,
-              updatedAt: s.updatedAt,
-              messageCount: s.messageCount,
-              totalTokens: s.totalTokens,
-              running: s.running
-            })
-
-            const prev = prevOrcaSessionTokens.get(s.sessionId)
-            if (prev && s.totalTokens > prev.tokens && nowMs > prev.atMs) {
-              liveDeltaSamples.push({
-                timestampMs: nowMs,
-                deltaTokens: s.totalTokens - prev.tokens,
-                deltaDurationMs: nowMs - prev.atMs
-              })
-            }
-            prevOrcaSessionTokens.set(s.sessionId, { tokens: s.totalTokens, atMs: nowMs })
-          }
-          while (
-            liveDeltaSamples.length > 0 &&
-            liveDeltaSamples[0]!.timestampMs < nowMs - 90_000
-          ) {
-            liveDeltaSamples.shift()
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      return {
-        orcaSessions,
-        orcaLiveAgents: {
-          working,
-          waiting,
-          total,
-          focusedWorkspace,
-          workingByAgent
-        }
+      try {
+        const res = await orca.host.call('agent.listSessions', { limit: 200 })
+        return res.sessions.map((s) => ({
+          sessionId: s.sessionId,
+          agent: s.agent,
+          hostId: s.hostId,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt,
+          messageCount: s.messageCount,
+          totalTokens: s.totalTokens
+        }))
+      } catch {
+        return []
       }
     }
 
@@ -238,88 +208,128 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       }
     }
 
+    async function ensureDataset(
+      config: PulseSettingsConfig,
+      options: { forceDiskScan?: boolean; clearFileCache?: boolean } = {}
+    ): Promise<CachedRawDataset> {
+      const nowMs = nowFn()
+      const sig = buildConfigSignature(config)
+
+      if (options.clearFileCache) {
+        scanner.clearCache()
+      }
+
+      if (
+        !options.forceDiskScan &&
+        !options.clearFileCache &&
+        cachedDataset !== null &&
+        cachedDataset.configSignature === sig &&
+        nowMs - cachedDataset.scannedAtMs < SCAN_CACHE_TTL_MS
+      ) {
+        return cachedDataset
+      }
+
+      const [orcaSessions, scanRes] = await Promise.all([
+        queryOrcaHistorySessions(config.enableOrcaHistoryFallback),
+        Promise.resolve().then(() => scanner.scan(config))
+      ])
+
+      const dataset: CachedRawDataset = {
+        scannedAtMs: nowMs,
+        configSignature: sig,
+        records: scanRes.records,
+        sources: scanRes.sources,
+        orcaSessions,
+        scanDurationMs: scanRes.scanDurationMs,
+        dataFingerprint: computeDataFingerprint(scanRes.records, orcaSessions)
+      }
+      cachedDataset = dataset
+      return dataset
+    }
+
     function ensurePollTimer(intervalSec: number): void {
       if (deps.disableBackgroundTimer) return
       if (pollTimer !== null && currentIntervalSec === intervalSec) return
       if (pollTimer !== null) clearInterval(pollTimer)
       currentIntervalSec = intervalSec
       pollTimer = setInterval(() => {
-        void computeAndPublish({ broadcast: true })
+        void runBackgroundRefresh()
       }, intervalSec * 1000)
       ;(pollTimer as unknown as { unref?: () => void }).unref?.()
     }
 
-    async function computeAndPublish(
-      options: {
-        range?: TimeRangeKey
-        forceRescan?: boolean
-        broadcast?: boolean
-      } = {}
-    ): Promise<PulseSnapshot> {
+    async function buildSnapshotForRange(
+      range: TimeRangeKey,
+      options: { forceDiskScan?: boolean; clearFileCache?: boolean } = {}
+    ): Promise<{ snapshot: PulseSnapshot; config: PulseSettingsConfig; dataset: CachedRawDataset }> {
       const config = await readConfig()
       ensurePollTimer(config.refreshIntervalSeconds)
 
-      const targetRange = options.range ?? currentRange ?? config.defaultRange
-      currentRange = targetRange
-
-      const seeded = await readMockSnapshotIfSeeded(targetRange)
+      const seeded = await readMockSnapshotIfSeeded(range)
       if (seeded) {
-        lastSnapshot = seeded
         await syncStatusBar(seeded, config)
-        if (options.broadcast) {
-          orca.panels.post('pulse.updated', { snapshot: seeded })
+        return {
+          snapshot: seeded,
+          config,
+          dataset: {
+            scannedAtMs: nowFn(),
+            configSignature: '',
+            records: [],
+            sources: seeded.sources,
+            orcaSessions: [],
+            scanDurationMs: seeded.scanDurationMs,
+            dataFingerprint: 'mock'
+          }
         }
-        return seeded
       }
 
-      if (options.forceRescan) {
-        scanner.clearCache()
-      }
-
-      const nowMs = nowFn()
-      const [peakResetAtMs, orcaLive] = await Promise.all([
+      const [peakResetAtMs, dataset] = await Promise.all([
         readPeakResetMs(),
-        queryOrcaLiveState(nowMs)
+        ensureDataset(config, options)
       ])
-      const scanRes = scanner.scan(config)
 
       const snapshot = buildPulseSnapshot({
-        records: scanRes.records,
-        orcaSessions: orcaLive.orcaSessions,
+        records: dataset.records,
+        orcaSessions: dataset.orcaSessions,
         enableOrcaHistoryFallback: config.enableOrcaHistoryFallback,
-        orcaLiveAgents: orcaLive.orcaLiveAgents,
-        liveDeltaSamples,
-        sources: scanRes.sources,
-        range: targetRange,
-        nowMs,
+        sources: dataset.sources,
+        range,
+        nowMs: nowFn(),
         peakResetAtMs,
-        scanDurationMs: scanRes.scanDurationMs
+        scanDurationMs: dataset.scanDurationMs
       })
 
-      lastSnapshot = snapshot
       await syncStatusBar(snapshot, config)
-      if (options.broadcast) {
-        orca.panels.post('pulse.updated', { snapshot })
+      return { snapshot, config, dataset }
+    }
+
+    async function runBackgroundRefresh(): Promise<void> {
+      const config = await readConfig()
+      ensurePollTimer(config.refreshIntervalSeconds)
+      const targetRange = activePanelRange ?? config.defaultRange
+      const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
+        forceDiskScan: true
+      })
+      // Only push to open panels when underlying usage records actually changed on disk
+      if (dataset.dataFingerprint !== lastBroadcastFingerprint) {
+        lastBroadcastFingerprint = dataset.dataFingerprint
+        orca.panels.post('pulse.updated', { range: targetRange, snapshot })
       }
-      return snapshot
     }
 
-    function scheduleQuickRefresh(): void {
-      if (debounceTimer !== null) clearTimeout(debounceTimer)
-      debounceTimer = setTimeout(() => {
-        debounceTimer = null
-        void computeAndPublish({ broadcast: true })
-      }, 350)
-      ;(debounceTimer as unknown as { unref?: () => void }).unref?.()
-    }
-
+    // RPC Handlers
     disposables.push(
       orca.panels.handle('pulse.getSnapshot', async (input) => {
-        return computeAndPublish({
-          range: input?.range,
-          forceRescan: input?.forceRescan,
-          broadcast: Boolean(input?.forceRescan)
+        const config = await readConfig()
+        const targetRange = input?.range ?? activePanelRange ?? config.defaultRange
+        activePanelRange = targetRange
+        const isForce = Boolean(input?.forceRescan)
+        const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
+          forceDiskScan: isForce,
+          clearFileCache: isForce
         })
+        lastBroadcastFingerprint = dataset.dataFingerprint
+        return snapshot
       })
     )
 
@@ -328,7 +338,14 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         if (hasCap('settings:own')) {
           await orca.settings.set(settingKey, enabled)
         }
-        return computeAndPublish({ range, forceRescan: false, broadcast: true })
+        const config = await readConfig()
+        const targetRange = range ?? activePanelRange ?? config.defaultRange
+        activePanelRange = targetRange
+        const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
+          forceDiskScan: true
+        })
+        lastBroadcastFingerprint = dataset.dataFingerprint
+        return snapshot
       })
     )
 
@@ -338,39 +355,47 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         if (hasCap('storage:own')) {
           await orca.storage.set(STORAGE_PEAK_RESET_KEY, ts)
         }
-        return computeAndPublish({ range: input?.range, broadcast: true })
+        const config = await readConfig()
+        const targetRange = input?.range ?? activePanelRange ?? config.defaultRange
+        activePanelRange = targetRange
+        const { snapshot } = await buildSnapshotForRange(targetRange)
+        return snapshot
       })
     )
 
     disposables.push(
       orca.panels.handle('pulse.exportCsv', async ({ range }) => {
-        const snap =
-          lastSnapshot && lastSnapshot.range === range
-            ? lastSnapshot
-            : await computeAndPublish({ range })
-        const dateTag = new Date(snap.generatedAtMs).toISOString().slice(0, 10)
+        const { snapshot } = await buildSnapshotForRange(range)
+        const dateTag = new Date(snapshot.generatedAtMs).toISOString().slice(0, 10)
         return {
           filename: `token-pulse-${range}-${dateTag}.csv`,
-          csv: formatSnapshotCsv(snap)
+          csv: formatSnapshotCsv(snapshot)
         }
       })
     )
 
+    // Commands
     disposables.push(
       orca.commands.register('token-pulse.showSummary', async () => {
-        const snap = await computeAndPublish({ broadcast: true })
+        const config = await readConfig()
+        const targetRange = activePanelRange ?? config.defaultRange
+        const { snapshot } = await buildSnapshotForRange(targetRange)
         orca.panels.post('pulse.command', { commandId: 'token-pulse.showSummary' })
-        const tp = snap.throughput
-        const rate = tp.liveOutputTokPerSec > 0 ? tp.liveOutputTokPerSec : tp.avgOutputTokPerSec
-        return `${formatTokPerSec(rate)}（均值 ${snap.throughput.avgOutputTokPerSec.toFixed(1)} · P95 ${snap.throughput.p95OutputTokPerSec.toFixed(1)}）｜ 今日实际 ${formatCompactTokens(snap.todayTotals.activeTokens)} · ${formatRangeLabel(snap.range)}实际 ${formatCompactTokens(snap.totals.activeTokens)}（缓存复用 ${formatCompactTokens(snap.totals.cachedInputTokens)}）`
+        return `${formatTokPerSec(snapshot.throughput.avgOutputTokPerSec)}（中位 ${snapshot.throughput.p50OutputTokPerSec.toFixed(1)} · P95 ${snapshot.throughput.p95OutputTokPerSec.toFixed(1)}）｜ 今日实际 ${formatCompactTokens(snapshot.todayTotals.activeTokens)} · ${formatRangeLabel(snapshot.range)}实际 ${formatCompactTokens(snapshot.totals.activeTokens)}（缓存复用 ${formatCompactTokens(snapshot.totals.cachedInputTokens)}）`
       })
     )
 
     disposables.push(
       orca.commands.register('token-pulse.refresh', async () => {
-        const snap = await computeAndPublish({ forceRescan: true, broadcast: true })
-        orca.panels.post('pulse.command', { commandId: 'token-pulse.refresh' })
-        return `已刷新全机 Agent 用量（${snap.scanDurationMs}ms）：${formatRangeLabel(snap.range)}实际消耗 ${formatCompactTokens(snap.totals.activeTokens)}，均值 ${snap.throughput.avgOutputTokPerSec.toFixed(1)} tok/s。`
+        const config = await readConfig()
+        const targetRange = activePanelRange ?? config.defaultRange
+        const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
+          forceDiskScan: true,
+          clearFileCache: true
+        })
+        lastBroadcastFingerprint = dataset.dataFingerprint
+        orca.panels.post('pulse.updated', { range: targetRange, snapshot })
+        return `已刷新全机 Agent 用量（${snapshot.scanDurationMs}ms）：${formatRangeLabel(snapshot.range)}实际消耗 ${formatCompactTokens(snapshot.totals.activeTokens)}，均值 ${snapshot.throughput.avgOutputTokPerSec.toFixed(1)} tok/s。`
       })
     )
 
@@ -380,47 +405,31 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         if (hasCap('storage:own')) {
           await orca.storage.set(STORAGE_PEAK_RESET_KEY, ts)
         }
-        await computeAndPublish({ broadcast: true })
-        return '已重置峰值 tok/s 窗口。'
+        const config = await readConfig()
+        const targetRange = activePanelRange ?? config.defaultRange
+        const { snapshot } = await buildSnapshotForRange(targetRange)
+        orca.panels.post('pulse.updated', { range: targetRange, snapshot })
+        return '已重置峰值 tok/s 记录。'
       })
     )
-
-    if (hasCap('agent:read')) {
-      disposables.push(
-        orca.events.on('agent.status.changed', () => {
-          scheduleQuickRefresh()
-        })
-      )
-    }
-
-    if (hasCap('workspace:read')) {
-      disposables.push(
-        orca.events.on('workspace.changed', () => {
-          scheduleQuickRefresh()
-        })
-      )
-    }
 
     if (hasCap('settings:own')) {
       disposables.push(
         orca.settings.onDidChange(() => {
-          scheduleQuickRefresh()
+          cachedDataset = null
+          void runBackgroundRefresh()
         })
       )
     }
 
     if (!deps.disableBackgroundTimer) {
-      void computeAndPublish({ broadcast: false })
+      void runBackgroundRefresh()
     }
 
     activeStopHook = () => {
       if (pollTimer !== null) {
         clearInterval(pollTimer)
         pollTimer = null
-      }
-      if (debounceTimer !== null) {
-        clearTimeout(debounceTimer)
-        debounceTimer = null
       }
       for (const d of disposables) {
         try {

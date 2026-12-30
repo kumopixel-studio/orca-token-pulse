@@ -344,8 +344,7 @@ test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by ac
           createdAt: nowMs - 10_000,
           updatedAt: nowMs - 2_000,
           messageCount: 2,
-          totalTokens: 4400,
-          running: true
+          totalTokens: 4400
         },
         {
           sessionId: 'copilot-unique-session-99',
@@ -354,19 +353,10 @@ test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by ac
           createdAt: nowMs - 20_000,
           updatedAt: nowMs - 5_000,
           messageCount: 4,
-          totalTokens: 900,
-          running: false
+          totalTokens: 900
         }
       ],
       enableOrcaHistoryFallback: true,
-      orcaLiveAgents: {
-        working: 1,
-        waiting: 0,
-        total: 1,
-        focusedWorkspace: 'orca-token-pulse',
-        workingByAgent: { codex: 1 }
-      },
-      liveDeltaSamples: [],
       sources: scan1.sources,
       range: 'today',
       nowMs,

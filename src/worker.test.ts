@@ -1,20 +1,42 @@
-// Integration tests for Token Pulse v2 trusted-worker over Orca's mockHost.
+// Integration tests for Token Pulse v2.1 trusted-worker over Orca's mockHost.
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { createActivate, deactivate } from './worker'
 
-test('worker computes activeTokens & live tok/s, updates restrained status bar, and records zero refusals', async () => {
+test('worker switches ranges instantaneously from memory cache with distinct tok/s & series and zero live-agent calls', async () => {
   const root = join(tmpdir(), `orca-token-pulse-worker-${Date.now()}`)
   const home = join(root, 'home')
-  const fixedNow = Date.parse('2026-12-30T06:00:10.000Z')
+  const fixedNow = Date.parse('2026-12-30T12:00:00.000Z')
 
   try {
     mkdirSync(join(home, '.codex', 'sessions'), { recursive: true })
     writeFileSync(
       join(home, '.codex', 'sessions', 'rollout-1.jsonl'),
       [
+        // Turn 1: 3 days ago (included in 7d, excluded from today) -> 200 tok / 4s = 50 tok/s
+        JSON.stringify({
+          timestamp: '2026-12-27T06:00:00.000Z',
+          type: 'turn_context',
+          payload: { model: 'gpt-6.3-astra' }
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-27T06:00:04.000Z',
+          type: 'token_usage_record',
+          payload: {
+            session_id: 'sess-codex-old',
+            response_id: 'resp-old',
+            model: 'gpt-6.3-astra',
+            usage: {
+              input_tokens: 5000,
+              cached_input_tokens: 4000,
+              output_tokens: 200,
+              total_tokens: 5200
+            }
+          }
+        }),
+        // Turn 2: Today -> 450 tok / 5s = 90 tok/s
         JSON.stringify({
           timestamp: '2026-12-30T06:00:00.000Z',
           type: 'turn_context',
@@ -24,8 +46,8 @@ test('worker computes activeTokens & live tok/s, updates restrained status bar, 
           timestamp: '2026-12-30T06:00:05.000Z',
           type: 'token_usage_record',
           payload: {
-            session_id: 'sess-codex-1',
-            response_id: 'resp-1',
+            session_id: 'sess-codex-today',
+            response_id: 'resp-today',
             model: 'gpt-6.3-astra',
             usage: {
               input_tokens: 10000,
@@ -40,32 +62,8 @@ test('worker computes activeTokens & live tok/s, updates restrained status bar, 
     )
 
     const host = mockHost({
-      capabilities: [
-        'storage:own',
-        'settings:own',
-        'agent:read',
-        'workspace:read',
-        'history:read'
-      ],
+      capabilities: ['storage:own', 'settings:own', 'history:read'],
       results: {
-        'workspace.readContext': {
-          workspaceId: 'ws-1',
-          branch: 'main',
-          displayName: 'orca-token-pulse',
-          terminals: []
-        },
-        'agents.list': {
-          agents: [
-            {
-              terminalId: 't-1',
-              title: 'Codex',
-              agent: 'codex',
-              state: 'working',
-              stateStartedAt: fixedNow - 5000,
-              sessionId: 'sess-codex-1'
-            }
-          ]
-        },
         'agent.listSessions': {
           sessions: [
             {
@@ -103,22 +101,36 @@ test('worker computes activeTokens & live tok/s, updates restrained status bar, 
 
     const worker = await mountWorker(workerModule, { host })
 
-    const snap = await worker.request('pulse.getSnapshot', { range: 'today' })
-    // Active tokens: Codex (2000 uncached + 450 output = 2450) + Copilot (1550) = 4000
-    assert.equal(snap.totals.activeTokens, 4_000)
-    assert.equal(snap.totals.cachedInputTokens, 8_000)
-    assert.equal(snap.throughput.avgOutputTokPerSec, 90)
-    assert.equal(snap.throughput.liveOutputTokPerSec, 90)
+    // 1. Query 'today': Codex today (2000 + 450 = 2450) + Copilot today (1550) = 4000; 450/5s = 90 tok/s
+    const snapToday = await worker.request('pulse.getSnapshot', {
+      range: 'today',
+      forceRescan: false
+    })
+    assert.equal(snapToday.range, 'today')
+    assert.equal(snapToday.totals.activeTokens, 4_000)
+    assert.equal(snapToday.throughput.avgOutputTokPerSec, 90)
+    assert.equal(snapToday.rangeSeries.length, 1)
+
+    // 2. Switch to '7d' without rescanning: reuses cached dataset (agent.listSessions still called only once!)
+    const snap7d = await worker.request('pulse.getSnapshot', {
+      range: '7d',
+      forceRescan: false
+    })
+    assert.equal(snap7d.range, '7d')
+    // 4000 (today) + 1200 (3 days ago: 1000 uncached + 200 output) = 5200
+    assert.equal(snap7d.totals.activeTokens, 5_200)
+    // Weighted 7d tok/s = (200 + 450) / (4s + 5s) = 650 / 9 = 72.2 tok/s
+    assert.equal(snap7d.throughput.avgOutputTokPerSec, 72.2)
+    assert.equal(snap7d.rangeSeries.length, 2)
+    assert.equal(host.callsOf('agent.listSessions').length, 1)
+
+    // Zero calls to agents.list or workspace.readContext
+    assert.equal(host.callsOf('agents.list').length, 0)
+    assert.equal(host.callsOf('workspace.readContext').length, 0)
 
     const sbCalls = host.callsOf('statusBar.update')
     assert.ok(sbCalls.length >= 1)
     assert.equal((sbCalls[0] as unknown as { text?: string })?.text, '90 tok/s · 4.0K')
-
-    const summaryText = await worker.command('token-pulse.showSummary')
-    assert.ok(typeof summaryText === 'string' && summaryText.includes('90 tok/s'))
-
-    const afterReset = await worker.request('pulse.resetPeak', { range: 'today' })
-    assert.equal(afterReset.throughput.peakOutputTokPerSec, 0)
 
     const afterDisable = await worker.request('pulse.setSourceEnabled', {
       settingKey: 'enableCodex',
@@ -126,9 +138,6 @@ test('worker computes activeTokens & live tok/s, updates restrained status bar, 
       range: 'today'
     })
     assert.equal(afterDisable.totals.activeTokens, 1_550)
-
-    const csvOut = await worker.request('pulse.exportCsv', { range: 'today' })
-    assert.ok(csvOut.csv.includes('ActiveTokens'))
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

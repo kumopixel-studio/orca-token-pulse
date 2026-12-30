@@ -1,14 +1,14 @@
 // Pure multi-agent token & tok/s aggregation, deduplication, and CSV export.
-// Separates actual active token consumption (input + cacheWrite + output) from repeated KV-cache reads.
+// Strictly range-consistent: every metric and chart series reflects the selected TimeRangeKey.
 
 import type {
   AgentBreakdownRow,
   DailyPoint,
   EnvironmentBreakdownRow,
-  LiveSeriesPoint,
   ModelBreakdownRow,
   PulseSnapshot,
   PulseThroughputMetrics,
+  RangeSeriesPoint,
   SessionSummaryRow,
   SourceAuditItem,
   TimeRangeKey,
@@ -25,27 +25,12 @@ export type OrcaHistorySessionInput = {
   updatedAt: number
   messageCount: number
   totalTokens: number
-  running: boolean
-}
-
-export type LiveTokenDeltaSample = {
-  timestampMs: number
-  deltaTokens: number
-  deltaDurationMs: number
 }
 
 export type BuildSnapshotParams = {
   records: readonly UsageTurnRecord[]
   orcaSessions: readonly OrcaHistorySessionInput[]
   enableOrcaHistoryFallback: boolean
-  orcaLiveAgents: {
-    working: number
-    waiting: number
-    total: number
-    focusedWorkspace: string | null
-    workingByAgent: Record<string, number>
-  }
-  liveDeltaSamples: readonly LiveTokenDeltaSample[]
   sources: readonly SourceAuditItem[]
   range: TimeRangeKey
   nowMs: number
@@ -55,8 +40,7 @@ export type BuildSnapshotParams = {
 
 const UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
 const MAX_PLAUSIBLE_OUTPUT_TOK_PER_SEC = 650
-const LIVE_WINDOW_MS = 60_000
-const ACTIVE_RECENT_MS = 20_000
+const MAX_CHART_POINTS = 40
 
 function round1(val: number): number {
   if (!Number.isFinite(val) || val <= 0) return 0
@@ -79,6 +63,16 @@ function localDateKey(timestampMs: number): string {
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
   return `${y}-${m}-${day}`
+}
+
+function shortTimeLabel(timestampMs: number, includeDate: boolean): string {
+  const d = new Date(timestampMs)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  if (!includeDate) return `${hh}:${mm}`
+  const mo = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${mo}-${day} ${hh}:${mm}`
 }
 
 export function getRangeStartMs(range: TimeRangeKey, nowMs: number): number {
@@ -189,13 +183,59 @@ function computeWeightedOutputTokPerSec(records: readonly UsageTurnRecord[]): {
   }
 }
 
+function buildRangeSeries(
+  rangeSamples: readonly TimedTurnSample[],
+  range: TimeRangeKey
+): RangeSeriesPoint[] {
+  if (rangeSamples.length === 0) return []
+  const sorted = [...rangeSamples].sort((a, b) => a.record.timestampMs - b.record.timestampMs)
+  const includeDate = range !== 'today'
+
+  if (sorted.length <= MAX_CHART_POINTS) {
+    return sorted.map((s) => ({
+      timestampMs: s.record.timestampMs,
+      outputTokPerSec: round1(s.outputTokPerSec),
+      outputTokens: s.record.outputTokens,
+      turnCount: 1,
+      label: `${shortTimeLabel(s.record.timestampMs, includeDate)} · ${s.record.agentLabel}`
+    }))
+  }
+
+  // Bucket evenly across the range's turns so 7d / 30d / all reflect the whole window
+  const points: RangeSeriesPoint[] = []
+  const bucketSize = sorted.length / MAX_CHART_POINTS
+  for (let b = 0; b < MAX_CHART_POINTS; b++) {
+    const startIdx = Math.floor(b * bucketSize)
+    const endIdx = Math.min(sorted.length, Math.floor((b + 1) * bucketSize))
+    if (endIdx <= startIdx) continue
+
+    let sumOut = 0
+    let sumSec = 0
+    for (let i = startIdx; i < endIdx; i++) {
+      const item = sorted[i]!
+      sumOut += item.record.outputTokens
+      sumSec += item.durationSec
+    }
+    const mid = sorted[Math.floor((startIdx + endIdx - 1) / 2)]!
+    const count = endIdx - startIdx
+    if (sumSec > 0) {
+      points.push({
+        timestampMs: mid.record.timestampMs,
+        outputTokPerSec: round1(sumOut / sumSec),
+        outputTokens: sumOut,
+        turnCount: count,
+        label: `${shortTimeLabel(mid.record.timestampMs, includeDate)} (${count}轮均值)`
+      })
+    }
+  }
+  return points
+}
+
 export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   const {
     records: localRecords,
     orcaSessions,
     enableOrcaHistoryFallback,
-    orcaLiveAgents,
-    liveDeltaSamples,
     sources,
     range,
     nowMs,
@@ -204,8 +244,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   } = params
 
   const knownSessionKeys = new Set<string>()
-  const runningSessionKeys = new Set<string>()
-
   for (const r of localRecords) {
     knownSessionKeys.add(r.sessionId.toLowerCase())
     const uuid = extractUuid(r.sessionId)
@@ -218,11 +256,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   for (const os of orcaSessions) {
     const rawId = (os.sessionId || '').toLowerCase()
     const uuid = extractUuid(rawId)
-    if (os.running) {
-      if (rawId) runningSessionKeys.add(rawId)
-      if (uuid) runningSessionKeys.add(uuid)
-    }
-
     const alreadyParsedLocally =
       (rawId && knownSessionKeys.has(rawId)) || (uuid !== null && knownSessionKeys.has(uuid))
     if (alreadyParsedLocally || !enableOrcaHistoryFallback || os.totalTokens <= 0) {
@@ -239,7 +272,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       source: 'orca-history',
       environment: isWsl ? 'wsl' : 'local',
       sessionId: os.sessionId,
-      model: `${agent}`,
+      model: agent,
       timestampMs: os.updatedAt || os.createdAt || nowMs,
       durationMs: null,
       decodeDurationMs: null,
@@ -307,58 +340,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   peakCandidates.sort((a, b) => a - b)
   ttfts.sort((a, b) => a - b)
 
-  const allSamples = extractTimedSamples(mergedRecords)
-  const liveTurnSamples = allSamples.filter(
-    (s) => s.record.timestampMs >= nowMs - LIVE_WINDOW_MS && s.record.timestampMs <= nowMs + 10_000
-  )
-  let liveOutputTokPerSec = 0
-  let liveTotalTokPerSec = 0
-  if (liveTurnSamples.length > 0) {
-    let lOut = 0
-    let lTot = 0
-    let lSec = 0
-    for (const s of liveTurnSamples) {
-      lOut += s.record.outputTokens
-      lTot += s.record.totalTokens
-      lSec += s.durationSec
-    }
-    if (lSec > 0) {
-      liveOutputTokPerSec = round1(lOut / lSec)
-      liveTotalTokPerSec = round1(lTot / lSec)
-    }
-  } else {
-    const activeDeltas = liveDeltaSamples.filter(
-      (d) =>
-        d.timestampMs >= nowMs - LIVE_WINDOW_MS && d.deltaTokens > 0 && d.deltaDurationMs >= 500
-    )
-    if (activeDeltas.length > 0) {
-      let dTok = 0
-      let dSec = 0
-      for (const d of activeDeltas) {
-        dTok += d.deltaTokens
-        dSec += d.deltaDurationMs / 1000
-      }
-      if (dSec > 0) {
-        liveTotalTokPerSec = round1(dTok / dSec)
-      }
-    }
-  }
-
-  let lastActiveAtMs: number | null = null
-  for (const r of mergedRecords) {
-    if (lastActiveAtMs === null || r.timestampMs > lastActiveAtMs) {
-      lastActiveAtMs = r.timestampMs
-    }
-  }
-
-  const isLiveGenerating =
-    orcaLiveAgents.working > 0 ||
-    liveTurnSamples.some((s) => nowMs - s.record.timestampMs <= ACTIVE_RECENT_MS) ||
-    (lastActiveAtMs !== null && nowMs - lastActiveAtMs <= ACTIVE_RECENT_MS)
-
   const throughput: PulseThroughputMetrics = {
-    liveOutputTokPerSec,
-    liveTotalTokPerSec,
     avgOutputTokPerSec: sumSec > 0 ? round1(sumOut / sumSec) : 0,
     avgDecodeTokPerSec: decodeSec > 0 ? round1(decodeOut / decodeSec) : null,
     p50OutputTokPerSec: round1(percentile(rates, 0.5)),
@@ -368,12 +350,10 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     ),
     avgTotalTokPerSec: sumSec > 0 ? round1(sumTotal / sumSec) : 0,
     medianTtftMs: ttfts.length > 0 ? Math.round(percentile(ttfts, 0.5)) : null,
-    timedTurnCount: rangeSamples.length,
-    lastActiveAtMs,
-    isLiveGenerating
+    timedTurnCount: rangeSamples.length
   }
 
-  // Per-Agent breakdown ranked by actual activeTokens
+  // Per-Agent breakdown
   const byAgentMap = new Map<string, UsageTurnRecord[]>()
   for (const r of rangeRecords) {
     let arr = byAgentMap.get(r.agent)
@@ -388,10 +368,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   for (const [agent, list] of byAgentMap.entries()) {
     const agentTotals = computeTotals(list)
     const speed = computeWeightedOutputTokPerSec(list)
-    let agentLast: number | null = null
-    for (const item of list) {
-      if (agentLast === null || item.timestampMs > agentLast) agentLast = item.timestampMs
-    }
     agents.push({
       agent,
       label: formatAgentLabel(agent),
@@ -400,14 +376,12 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       p95OutputTokPerSec: speed.p95,
       peakOutputTokPerSec: speed.peak,
       shareRatio:
-        totals.activeTokens > 0 ? round3(agentTotals.activeTokens / totals.activeTokens) : 0,
-      lastActiveAtMs: agentLast,
-      activeInOrca: orcaLiveAgents.workingByAgent[agent] ?? 0
+        totals.activeTokens > 0 ? round3(agentTotals.activeTokens / totals.activeTokens) : 0
     })
   }
   agents.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
 
-  // Per-Model breakdown ranked by actual activeTokens
+  // Per-Model breakdown
   const byModelMap = new Map<string, UsageTurnRecord[]>()
   for (const r of rangeRecords) {
     const key = r.model || 'unknown'
@@ -522,11 +496,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       }
     }
     const speed = computeWeightedOutputTokPerSec(list)
-    const lowerSid = first.sessionId.toLowerCase()
-    const uuid = extractUuid(lowerSid)
-    const running =
-      runningSessionKeys.has(lowerSid) || (uuid !== null && runningSessionKeys.has(uuid))
-
     recentSessions.push({
       key: sKey,
       sessionId: first.sessionId,
@@ -541,25 +510,12 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       totalTokens,
       outputTokens,
       cachedInputTokens,
-      avgOutputTokPerSec: speed.avg,
-      running
+      avgOutputTokPerSec: speed.avg
     })
   }
   recentSessions.sort((a, b) => b.updatedAtMs - a.updatedAtMs)
 
-  const sortedSamples = [...allSamples].sort(
-    (a, b) => a.record.timestampMs - b.record.timestampMs
-  )
-  const recentSeries: LiveSeriesPoint[] = sortedSamples.slice(-56).map((s) => ({
-    timestampMs: s.record.timestampMs,
-    outputTokPerSec: round1(s.outputTokPerSec),
-    totalTokPerSec: round1(s.totalTokPerSec),
-    outputTokens: s.record.outputTokens,
-    activeTokens: s.record.activeTokens,
-    agent: s.record.agent,
-    agentLabel: s.record.agentLabel,
-    model: s.record.model
-  }))
+  const rangeSeries = buildRangeSeries(rangeSamples, range)
 
   return {
     generatedAtMs: nowMs,
@@ -573,13 +529,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     daily,
     environments,
     recentSessions: recentSessions.slice(0, 80),
-    recentSeries,
-    orcaLiveAgents: {
-      working: orcaLiveAgents.working,
-      waiting: orcaLiveAgents.waiting,
-      total: orcaLiveAgents.total,
-      focusedWorkspace: orcaLiveAgents.focusedWorkspace
-    },
+    rangeSeries,
     sources: enrichedSources
   }
 }

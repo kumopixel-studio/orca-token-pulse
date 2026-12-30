@@ -59,7 +59,7 @@ body {
 }
 
 .app {
-  padding: 10px 12px 18px;
+  padding: 0 12px 18px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -69,12 +69,18 @@ body {
   display: none !important;
 }
 
-/* Top bar */
+/* Sticky, jitter-free top bar */
 .topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  padding: 10px 0 6px;
+  background: var(--tp-bg);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
+  user-select: none;
 }
 
 .seg {
@@ -85,17 +91,26 @@ body {
   border: 1px solid var(--tp-hairline);
 }
 
+/* Fixed 4-column grid prevents any 1px horizontal button shift on click */
+.seg-range {
+  display: grid;
+  grid-template-columns: repeat(4, 44px);
+}
+
 .seg-btn {
   border: none;
   background: transparent;
   color: var(--tp-muted-fg);
-  padding: 3px 9px;
+  padding: 4px 6px;
   font-size: 11.5px;
   font-weight: 500;
+  font-family: var(--tp-sans);
+  text-align: center;
   border-radius: 5px;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 0.12s ease, background 0.12s ease;
+  user-select: none;
+  transition: color 0.1s ease, background 0.1s ease;
 }
 
 .seg-btn:hover {
@@ -105,7 +120,6 @@ body {
 .seg-btn.active {
   background: var(--tp-card);
   color: var(--tp-fg);
-  font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
@@ -113,11 +127,12 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex-shrink: 0;
 }
 
 .icon-btn {
-  width: 26px;
-  height: 26px;
+  width: 27px;
+  height: 27px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -147,13 +162,20 @@ body {
   }
 }
 
+/* Floating non-layout-shifting toast */
 .toast {
-  padding: 6px 10px;
+  position: fixed;
+  bottom: 10px;
+  right: 12px;
+  z-index: 50;
+  pointer-events: none;
+  padding: 5px 10px;
   border-radius: 6px;
-  background: var(--tp-accent-soft);
+  background: var(--tp-card);
   color: var(--tp-fg);
   font-size: 11.5px;
-  border: 1px solid color-mix(in srgb, var(--tp-accent-line) 24%, transparent);
+  border: 1px solid var(--tp-border);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
 }
 
 /* Collapsible sources drawer */
@@ -284,18 +306,6 @@ body {
   color: var(--tp-muted-fg);
 }
 
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--tp-muted-fg) 45%, transparent);
-}
-
-.status-dot.live {
-  background: var(--tp-green);
-  box-shadow: 0 0 0 3px var(--tp-green-soft);
-}
-
 .ghost-pill {
   border: 1px solid var(--tp-hairline);
   background: var(--tp-surface-subtle);
@@ -349,20 +359,15 @@ body {
   padding: 1px 6px;
   border-radius: 4px;
   font-size: 10.5px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   background: var(--tp-muted);
   color: var(--tp-muted-fg);
 }
 
-.tag-live {
+.tag-green {
   background: var(--tp-green-soft);
   color: var(--tp-green);
-}
-
-.tag-accent {
-  background: var(--tp-accent-soft);
-  color: var(--tp-accent-line);
 }
 
 .meta-note {
@@ -400,7 +405,7 @@ body {
   text-overflow: ellipsis;
 }
 
-/* 4-column stat strip: guaranteed single-line, zero wrap */
+/* 4-column stat strip */
 .stat-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -476,27 +481,23 @@ body {
 }
 
 /* Sub-navigation tabs */
-.subtabs-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
 .subtabs {
-  display: inline-flex;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
   border-bottom: 1px solid var(--tp-border);
   width: 100%;
+  user-select: none;
 }
 
 .subtab {
   border: none;
   background: transparent;
   color: var(--tp-muted-fg);
-  padding: 6px 10px 7px;
+  padding: 6px 4px 7px;
   font-size: 12px;
   font-weight: 500;
+  font-family: var(--tp-sans);
+  text-align: center;
   cursor: pointer;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
@@ -509,11 +510,10 @@ body {
 
 .subtab.active {
   color: var(--tp-fg);
-  font-weight: 600;
   border-bottom-color: var(--tp-accent-line);
 }
 
-/* List rows (Agents / Models / Daily / Sessions) */
+/* List rows */
 .list {
   display: flex;
   flex-direction: column;

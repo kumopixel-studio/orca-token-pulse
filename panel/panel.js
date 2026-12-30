@@ -1,5 +1,6 @@
-// Token Pulse v2 minimalist HTML/SVG sidebar panel.
-// Talks directly to src/worker.ts via window.orca.plugin; zero external network, zero dependencies.
+// Token Pulse v2.1 minimalist HTML/SVG sidebar panel.
+// Race-free range switching with client-side per-range cache, monotonic requestSeq guard,
+// zero running/process status tracking, and non-layout-shifting UI feedback.
 
 (function () {
   const AGENT_COLORS = {
@@ -15,6 +16,13 @@
   }
   const FALLBACK_COLORS = ['#2563eb', '#059669', '#7c3aed', '#d97706', '#0891b2', '#db2777']
 
+  const RANGE_LABELS = {
+    today: '今日',
+    '7d': '近 7 天',
+    '30d': '近 30 天',
+    all: '全部'
+  }
+
   const SOURCE_TOGGLES = [
     { key: 'enableClaudeCode', label: 'Claude Code' },
     { key: 'enableCodex', label: 'OpenAI Codex' },
@@ -28,13 +36,16 @@
 
   const state = {
     range: '7d',
-    tab: 'agents', // 'agents' | 'models' | 'daily' | 'sessions'
-    modelSort: 'tokens', // 'tokens' | 'speed'
+    tab: 'agents',
+    modelSort: 'tokens',
     sessionQuery: '',
     drawerOpen: false,
     loading: true,
     snapshot: null,
-    selectedDayIdx: -1
+    cacheByRange: {},
+    selectedDayIdx: -1,
+    requestSeq: 0,
+    userTouchedBeforePrefs: false
   }
 
   function colorForAgent(agent, idx) {
@@ -64,17 +75,27 @@
     return (pct >= 10 ? Math.round(pct) : pct.toFixed(1)) + '%'
   }
 
-  function fmtRelTime(ms) {
+  function fmtDateShort(ms) {
     if (!ms) return ''
-    const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000))
-    if (diffSec < 15) return '刚刚'
-    if (diffSec < 60) return diffSec + '秒前'
-    const min = Math.floor(diffSec / 60)
-    if (min < 60) return min + '分钟前'
-    const hr = Math.floor(min / 60)
-    if (hr < 24) return hr + '小时前'
-    const day = Math.floor(hr / 24)
-    return day + '天前'
+    const d = new Date(ms)
+    const mo = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    const hh = String(d.getHours()).padStart(2, '0')
+    const mm = String(d.getMinutes()).padStart(2, '0')
+    return `${mo}-${day} ${hh}:${mm}`
+  }
+
+  function snapshotSignature(snap) {
+    if (!snap) return ''
+    return [
+      snap.range,
+      snap.totals.activeTokens,
+      snap.totals.cachedInputTokens,
+      snap.totals.turnCount,
+      snap.throughput.avgOutputTokPerSec,
+      snap.throughput.peakOutputTokPerSec,
+      (snap.sources || []).map((s) => `${s.id}:${s.enabled}:${s.recordCount}`).join(',')
+    ].join('|')
   }
 
   function el(tag, attrs, children) {
@@ -120,7 +141,7 @@
     t.textContent = msg
     t.classList.remove('hidden')
     if (toastTimer) clearTimeout(toastTimer)
-    toastTimer = setTimeout(() => t.classList.add('hidden'), 2600)
+    toastTimer = setTimeout(() => t.classList.add('hidden'), 2200)
   }
 
   function saveUiPrefs() {
@@ -133,6 +154,14 @@
         })
         .catch(() => {})
     }
+  }
+
+  function syncTopBarActiveClass() {
+    document.querySelectorAll('#range-bar .seg-btn').forEach((b) => {
+      const isAct = b.getAttribute('data-range') === state.range
+      b.classList.toggle('active', isAct)
+      b.setAttribute('aria-selected', String(isAct))
+    })
   }
 
   function buildCsvFromSnapshot(snap) {
@@ -199,7 +228,6 @@
     return rows.join('\n') + '\n'
   }
 
-  // Smooth monotone cubic SVG path so curves never overshoot below 0
   function buildSmoothPath(coords) {
     if (coords.length === 0) return ''
     if (coords.length === 1) return `M ${coords[0][0].toFixed(1)} ${coords[0][1].toFixed(1)}`
@@ -215,42 +243,41 @@
 
   function renderThroughputCard(snap) {
     const tp = snap.throughput
-    const series = snap.recentSeries || []
-    const heroRate = tp.liveOutputTokPerSec > 0 ? tp.liveOutputTokPerSec : tp.avgOutputTokPerSec
+    const series = snap.rangeSeries || []
+    const periodLabel = RANGE_LABELS[snap.range] || snap.range
 
     const card = el('section', { className: 'card' }, [])
 
-    const topRow = el('div', { className: 'card-top' }, [
-      el('div', { className: 'label-row' }, [
-        el('span', { className: 'status-dot' + (tp.isLiveGenerating ? ' live' : '') }),
-        el('span', { textContent: '生成速率' })
-      ]),
-      tp.peakOutputTokPerSec > 0
-        ? el('button', {
-            type: 'button',
-            className: 'ghost-pill',
-            title: '点击重置峰值记录',
-            textContent: `峰值 ${fmtRateNum(tp.peakOutputTokPerSec)}`,
-            onclick: () => void resetPeak()
-          })
-        : null
-    ])
-    card.appendChild(topRow)
+    card.appendChild(
+      el('div', { className: 'card-top' }, [
+        el('div', { className: 'label-row' }, [
+          el('span', { textContent: `输出生成速率 · ${periodLabel}` })
+        ]),
+        tp.peakOutputTokPerSec > 0
+          ? el('button', {
+              type: 'button',
+              className: 'ghost-pill',
+              title: '点击重置峰值记录',
+              textContent: `峰值 ${fmtRateNum(tp.peakOutputTokPerSec)}`,
+              onclick: () => void resetPeak()
+            })
+          : null
+      ])
+    )
 
-    const heroRow = el('div', { className: 'hero-row' }, [
-      el('div', { className: 'hero-main' }, [
-        el('span', { className: 'hero-num', textContent: fmtRateNum(heroRate) }),
-        el('span', { className: 'hero-unit', textContent: 'tok/s' }),
+    card.appendChild(
+      el('div', { className: 'hero-row' }, [
+        el('div', { className: 'hero-main' }, [
+          el('span', { className: 'hero-num', textContent: fmtRateNum(tp.avgOutputTokPerSec) }),
+          el('span', { className: 'hero-unit', textContent: 'tok/s' }),
+          el('span', { className: 'tag', textContent: '加权均值' })
+        ]),
         el('span', {
-          className: 'tag ' + (tp.liveOutputTokPerSec > 0 ? 'tag-live' : ''),
-          textContent: tp.liveOutputTokPerSec > 0 ? '实时 60s' : '输出均值'
+          className: 'meta-note mono',
+          textContent: `${fmtTok(tp.timedTurnCount)} 轮测速`
         })
-      ]),
-      tp.lastActiveAtMs
-        ? el('span', { className: 'meta-note', textContent: fmtRelTime(tp.lastActiveAtMs) })
-        : null
-    ])
-    card.appendChild(heroRow)
+      ])
+    )
 
     if (series.length >= 2) {
       const W = 340
@@ -262,7 +289,8 @@
       const plotH = H - padTop - padBot
 
       const sortedVals = series.map((p) => p.outputTokPerSec).sort((a, b) => a - b)
-      const p92 = sortedVals[Math.min(sortedVals.length - 1, Math.floor(sortedVals.length * 0.92))] || 10
+      const p92 =
+        sortedVals[Math.min(sortedVals.length - 1, Math.floor(sortedVals.length * 0.92))] || 10
       const absMax = sortedVals[sortedVals.length - 1] || 10
       const maxY = Math.max(10, absMax > p92 * 2.2 ? p92 * 1.35 : absMax * 1.12)
 
@@ -289,15 +317,23 @@
       const hoverDot = svgEl('circle', {
         cx: lastPt[0].toFixed(1),
         cy: lastPt[1].toFixed(1),
-        r: '3.2',
+        r: '3',
         fill: 'var(--tp-accent-line)'
       })
 
       const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' }, [
         svgEl('defs', {}, [
           svgEl('linearGradient', { id: 'tpArea', x1: '0', y1: '0', x2: '0', y2: '1' }, [
-            svgEl('stop', { offset: '0%', 'stop-color': 'var(--tp-accent-line)', 'stop-opacity': '0.24' }),
-            svgEl('stop', { offset: '100%', 'stop-color': 'var(--tp-accent-line)', 'stop-opacity': '0.01' })
+            svgEl('stop', {
+              offset: '0%',
+              'stop-color': 'var(--tp-accent-line)',
+              'stop-opacity': '0.22'
+            }),
+            svgEl('stop', {
+              offset: '100%',
+              'stop-color': 'var(--tp-accent-line)',
+              'stop-opacity': '0.01'
+            })
           ])
         ]),
         avgY !== null
@@ -324,7 +360,7 @@
         hoverDot
       ])
 
-      const defaultScrubLeft = `最近 ${series.length} 轮推理测速`
+      const defaultScrubLeft = `${periodLabel}速率走势`
       const defaultScrubRight =
         tp.avgDecodeTokPerSec !== null ? `流式解码 ${fmtRateNum(tp.avgDecodeTokPerSec)} tok/s` : ''
       const scrubLeftEl = el('span', { textContent: defaultScrubLeft })
@@ -344,7 +380,7 @@
         hoverLine.setAttribute('opacity', '0.65')
         hoverDot.setAttribute('cx', pt[0].toFixed(1))
         hoverDot.setAttribute('cy', pt[1].toFixed(1))
-        scrubLeftEl.textContent = `${item.agentLabel} · ${item.model}`
+        scrubLeftEl.textContent = item.label
         scrubRightEl.textContent = `${item.outputTokPerSec.toFixed(1)} tok/s · ${fmtTok(item.outputTokens)}`
       })
       chartBox.addEventListener('mouseleave', () => {
@@ -367,31 +403,33 @@
           : tp.medianTtftMs + 'ms'
         : fmtRateNum(tp.avgTotalTokPerSec) + '/s'
 
-    const strip = el('div', { className: 'stat-strip' }, [
-      el('div', { className: 'stat-cell' }, [
-        el('span', { className: 'stat-k', textContent: '均值' }),
-        el('span', { className: 'stat-v', textContent: fmtRateNum(tp.avgOutputTokPerSec) })
-      ]),
-      el('div', { className: 'stat-cell' }, [
-        el('span', { className: 'stat-k', textContent: '中位 P50' }),
-        el('span', { className: 'stat-v', textContent: fmtRateNum(tp.p50OutputTokPerSec) })
-      ]),
-      el('div', { className: 'stat-cell' }, [
-        el('span', { className: 'stat-k', textContent: 'P95' }),
-        el('span', { className: 'stat-v', textContent: fmtRateNum(tp.p95OutputTokPerSec) })
-      ]),
-      el('div', { className: 'stat-cell' }, [
-        el('span', { className: 'stat-k', textContent: fourthLabel }),
-        el('span', { className: 'stat-v', textContent: fourthVal })
+    card.appendChild(
+      el('div', { className: 'stat-strip' }, [
+        el('div', { className: 'stat-cell' }, [
+          el('span', { className: 'stat-k', textContent: '中位 P50' }),
+          el('span', { className: 'stat-v', textContent: fmtRateNum(tp.p50OutputTokPerSec) })
+        ]),
+        el('div', { className: 'stat-cell' }, [
+          el('span', { className: 'stat-k', textContent: 'P95' }),
+          el('span', { className: 'stat-v', textContent: fmtRateNum(tp.p95OutputTokPerSec) })
+        ]),
+        el('div', { className: 'stat-cell' }, [
+          el('span', { className: 'stat-k', textContent: '总吞吐' }),
+          el('span', { className: 'stat-v', textContent: fmtRateNum(tp.avgTotalTokPerSec) + '/s' })
+        ]),
+        el('div', { className: 'stat-cell' }, [
+          el('span', { className: 'stat-k', textContent: fourthLabel }),
+          el('span', { className: 'stat-v', textContent: fourthVal })
+        ])
       ])
-    ])
-    card.appendChild(strip)
+    )
 
     return card
   }
 
   function renderConsumptionCard(snap) {
     const tot = snap.totals
+    const periodLabel = RANGE_LABELS[snap.range] || snap.range
     const todayAct = snap.todayTotals.activeTokens
     const activeDenom = Math.max(1, tot.activeTokens)
     const outPct = Math.max(tot.outputTokens > 0 ? 4 : 0, (tot.outputTokens / activeDenom) * 100)
@@ -403,28 +441,34 @@
 
     return el('section', { className: 'card' }, [
       el('div', { className: 'card-top' }, [
-        el('div', {
-          className: 'label-row',
-          title: '实际消耗 = 新增输入 + 缓存写入 + 模型生成输出（不含上下文缓存重复命中）'
-        }, [el('span', { textContent: '实际消耗 Token' })]),
-        el('span', {
-          className: 'tag',
-          textContent: `今日 ${fmtTok(todayAct)}`
-        })
+        el(
+          'div',
+          {
+            className: 'label-row',
+            title: '实际消耗 = 新增输入 + 缓存写入 + 模型生成输出（不含上下文缓存重复命中）'
+          },
+          [el('span', { textContent: `实际消耗 Token · ${periodLabel}` })]
+        ),
+        snap.range !== 'today'
+          ? el('span', {
+              className: 'tag',
+              textContent: `今日 ${fmtTok(todayAct)}`
+            })
+          : null
       ]),
       el('div', { className: 'hero-row' }, [
         el('div', { className: 'hero-main' }, [
           el('span', { className: 'hero-num', textContent: fmtTok(tot.activeTokens) }),
           tot.cacheHitRate > 0
             ? el('span', {
-                className: 'tag tag-live',
+                className: 'tag tag-green',
                 title: `上下文缓存复用 ${fmtTok(tot.cachedInputTokens)} Tokens`,
                 textContent: `缓存命中 ${fmtPct(tot.cacheHitRate)}`
               })
             : null
         ]),
         el('span', {
-          className: 'meta-note',
+          className: 'meta-note mono',
           textContent: `${tot.sessionCount} 会话 · ${fmtTok(tot.turnCount)} 轮`
         })
       ]),
@@ -487,7 +531,7 @@
 
   function renderAgentsList(snap) {
     if (!snap.agents || snap.agents.length === 0) {
-      return el('div', { className: 'empty-box', textContent: '所选时间周期内暂无 Agent 记录' })
+      return el('div', { className: 'empty-box', textContent: '当前时间周期内暂无 Agent 记录' })
     }
     return el(
       'div',
@@ -499,10 +543,7 @@
           el('div', { className: 'item-head' }, [
             el('div', { className: 'item-title' }, [
               el('span', { className: 'swatch', style: `background:${color}` }),
-              el('span', { className: 'item-title-text', textContent: a.label }),
-              a.activeInOrca > 0
-                ? el('span', { className: 'tag tag-live', textContent: '运行中' })
-                : null
+              el('span', { className: 'item-title-text', textContent: a.label })
             ]),
             el('div', { className: 'item-nums' }, [
               a.avgOutputTokPerSec > 0
@@ -515,7 +556,10 @@
             ])
           ]),
           el('div', { className: 'slim-track' }, [
-            el('div', { className: 'slim-fill', style: `width:${pct.toFixed(1)}%;background:${color}` })
+            el('div', {
+              className: 'slim-fill',
+              style: `width:${pct.toFixed(1)}%;background:${color}`
+            })
           ]),
           el('div', { className: 'item-sub' }, [
             el('span', {
@@ -530,7 +574,7 @@
 
   function renderModelsList(snap) {
     if (!snap.models || snap.models.length === 0) {
-      return el('div', { className: 'empty-box', textContent: '所选周期内暂无模型记录' })
+      return el('div', { className: 'empty-box', textContent: '当前周期内暂无模型记录' })
     }
 
     const list = [...snap.models]
@@ -576,7 +620,9 @@
       const val = state.modelSort === 'speed' ? m.avgOutputTokPerSec : m.totals.activeTokens
       const pct = Math.min(100, Math.max(2, (val / maxMetric) * 100))
       const barColor =
-        state.modelSort === 'speed' ? 'var(--tp-green)' : FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
+        state.modelSort === 'speed'
+          ? 'var(--tp-green)'
+          : FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
 
       return el('div', { className: 'item-card' }, [
         el('div', { className: 'item-head' }, [
@@ -594,7 +640,10 @@
           ])
         ]),
         el('div', { className: 'slim-track' }, [
-          el('div', { className: 'slim-fill', style: `width:${pct.toFixed(1)}%;background:${barColor}` })
+          el('div', {
+            className: 'slim-fill',
+            style: `width:${pct.toFixed(1)}%;background:${barColor}`
+          })
         ]),
         el('div', { className: 'item-sub' }, [
           el('span', { textContent: m.agents.join(' · ') }),
@@ -615,7 +664,7 @@
   function renderDailyView(snap) {
     const days = snap.daily || []
     if (days.length === 0) {
-      return el('div', { className: 'empty-box', textContent: '所选周期内暂无按日趋势' })
+      return el('div', { className: 'empty-box', textContent: '当前周期内暂无按日趋势' })
     }
 
     const recentDays = days.slice(-21)
@@ -710,17 +759,6 @@
   }
 
   function renderSessionsView(snap) {
-    const q = state.sessionQuery.trim().toLowerCase()
-    const filtered = (snap.recentSessions || []).filter((s) => {
-      if (!q) return true
-      return (
-        s.agentLabel.toLowerCase().includes(q) ||
-        s.model.toLowerCase().includes(q) ||
-        s.environment.toLowerCase().includes(q) ||
-        s.sessionId.toLowerCase().includes(q)
-      )
-    })
-
     const searchInput = el('input', {
       type: 'search',
       className: 'search-input',
@@ -736,23 +774,21 @@
       }
     })
 
-    const body = el('div', { id: 'sessions-list-body' }, [buildSessionCards(snap, filtered)])
+    const body = el('div', { id: 'sessions-list-body' }, [buildSessionCards(snap)])
     return el('div', { className: 'list' }, [searchInput, body])
   }
 
-  function buildSessionCards(snap, prefiltered) {
+  function buildSessionCards(snap) {
     const q = state.sessionQuery.trim().toLowerCase()
-    const list =
-      prefiltered ||
-      (snap.recentSessions || []).filter((s) => {
-        if (!q) return true
-        return (
-          s.agentLabel.toLowerCase().includes(q) ||
-          s.model.toLowerCase().includes(q) ||
-          s.environment.toLowerCase().includes(q) ||
-          s.sessionId.toLowerCase().includes(q)
-        )
-      })
+    const list = (snap.recentSessions || []).filter((s) => {
+      if (!q) return true
+      return (
+        s.agentLabel.toLowerCase().includes(q) ||
+        s.model.toLowerCase().includes(q) ||
+        s.environment.toLowerCase().includes(q) ||
+        s.sessionId.toLowerCase().includes(q)
+      )
+    })
 
     if (list.length === 0) {
       return el('div', { className: 'empty-box', textContent: '无匹配会话记录' })
@@ -766,8 +802,8 @@
           el('div', { className: 'item-head' }, [
             el('div', { className: 'item-title' }, [
               el('span', {
-                className: s.running ? 'status-dot live' : 'swatch',
-                style: s.running ? '' : `background:${colorForAgent(s.agent, idx)}`
+                className: 'swatch',
+                style: `background:${colorForAgent(s.agent, idx)}`
               }),
               el('span', {
                 className: 'item-title-text',
@@ -790,7 +826,7 @@
               style: 'overflow:hidden;text-overflow:ellipsis',
               textContent: s.model
             }),
-            el('span', { textContent: `${s.turnCount} 轮 · ${fmtRelTime(s.updatedAtMs)}` })
+            el('span', { className: 'mono', textContent: `${s.turnCount} 轮 · ${fmtDateShort(s.updatedAtMs)}` })
           ])
         ])
       )
@@ -852,20 +888,21 @@
   }
 
   function render() {
-    document.querySelectorAll('#range-bar .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.getAttribute('data-range') === state.range)
-    })
+    syncTopBarActiveClass()
     renderSourcesDrawer()
 
     const root = document.getElementById('root')
     if (!root) return
+
+    // Preserve vertical scroll position across non-tab re-renders
+    const prevScrollY = window.scrollY
     root.textContent = ''
 
     if (!state.snapshot) {
       root.appendChild(
         el('div', {
           className: 'empty-box',
-          textContent: state.loading ? '正在扫描本机 Agent 日志...' : '暂无可用遥测数据'
+          textContent: state.loading ? '正在统计本机 Agent 日志...' : '暂无可用统计数据'
         })
       )
       return
@@ -891,9 +928,11 @@
           className: 'subtab' + (state.tab === t.id ? ' active' : ''),
           textContent: t.label,
           onclick: () => {
-            state.tab = t.id
-            saveUiPrefs()
-            render()
+            if (state.tab !== t.id) {
+              state.tab = t.id
+              saveUiPrefs()
+              render()
+            }
           }
         })
       )
@@ -905,7 +944,10 @@
     else if (state.tab === 'sessions') root.appendChild(renderSessionsView(snap))
     else root.appendChild(renderAgentsList(snap))
 
-    if (snap.environments && snap.environments.some((e) => e.environment === 'wsl' && e.turnCount > 0)) {
+    if (
+      snap.environments &&
+      snap.environments.some((e) => e.environment === 'wsl' && e.turnCount > 0)
+    ) {
       const wslEnv = snap.environments.find((e) => e.environment === 'wsl')
       if (wslEnv) {
         root.appendChild(
@@ -916,42 +958,89 @@
         )
       }
     }
+
+    if (prevScrollY > 0) {
+      window.scrollTo(0, prevScrollY)
+    }
   }
 
-  async function loadSnapshot(forceRescan) {
+  async function requestRangeSnapshot(targetRange, forceRescan) {
     if (typeof orca === 'undefined' || !orca.plugin) return
+    const seq = ++state.requestSeq
     const refreshBtn = document.getElementById('btn-refresh')
     if (forceRescan && refreshBtn) refreshBtn.classList.add('spinning')
-    state.loading = true
+
+    if (forceRescan) {
+      state.cacheByRange = {}
+    }
 
     try {
       const snap = await orca.plugin.request('pulse.getSnapshot', {
-        range: state.range,
+        range: targetRange,
         forceRescan: Boolean(forceRescan)
       })
+      // Ignore stale responses if the user already clicked another range tab
+      if (seq !== state.requestSeq || targetRange !== state.range) {
+        return
+      }
       if (snap) {
+        const prevSig = snapshotSignature(state.snapshot)
+        state.cacheByRange[targetRange] = snap
         state.snapshot = snap
-        state.selectedDayIdx = -1
-        if (forceRescan) showToast(`已刷新（${snap.scanDurationMs}ms）`)
+        state.loading = false
+        if (forceRescan) {
+          state.selectedDayIdx = -1
+          render()
+          showToast(`已刷新（${snap.scanDurationMs}ms）`)
+        } else if (snapshotSignature(snap) !== prevSig) {
+          state.selectedDayIdx = -1
+          render()
+        }
       }
     } catch (err) {
-      showToast('加载失败：' + (err && err.message ? err.message : String(err)))
+      if (seq === state.requestSeq) {
+        state.loading = false
+        render()
+        showToast('加载失败：' + (err && err.message ? err.message : String(err)))
+      }
     } finally {
-      state.loading = false
-      if (refreshBtn) refreshBtn.classList.remove('spinning')
-      render()
+      if (seq === state.requestSeq && refreshBtn) {
+        refreshBtn.classList.remove('spinning')
+      }
     }
+  }
+
+  function switchRange(nextRange) {
+    if (!nextRange || nextRange === state.range) return
+    state.userTouchedBeforePrefs = true
+    state.range = nextRange
+    state.selectedDayIdx = -1
+    saveUiPrefs()
+
+    // Instant synchronous switch if we already cached this range in memory;
+    // otherwise keep current cards steady (no empty flash!) while <1ms worker reply arrives.
+    if (state.cacheByRange[nextRange]) {
+      state.snapshot = state.cacheByRange[nextRange]
+      render()
+    } else {
+      syncTopBarActiveClass()
+    }
+    void requestRangeSnapshot(nextRange, false)
   }
 
   async function toggleSource(settingKey, enabled) {
     if (typeof orca === 'undefined' || !orca.plugin) return
+    const seq = ++state.requestSeq
+    const targetRange = state.range
+    state.cacheByRange = {}
     try {
       const snap = await orca.plugin.request('pulse.setSourceEnabled', {
         settingKey,
         enabled,
-        range: state.range
+        range: targetRange
       })
-      if (snap) {
+      if (seq === state.requestSeq && snap && targetRange === state.range) {
+        state.cacheByRange[targetRange] = snap
         state.snapshot = snap
         render()
       }
@@ -962,9 +1051,13 @@
 
   async function resetPeak() {
     if (typeof orca === 'undefined' || !orca.plugin) return
+    const seq = ++state.requestSeq
+    const targetRange = state.range
+    state.cacheByRange = {}
     try {
-      const snap = await orca.plugin.request('pulse.resetPeak', { range: state.range })
-      if (snap) {
+      const snap = await orca.plugin.request('pulse.resetPeak', { range: targetRange })
+      if (seq === state.requestSeq && snap && targetRange === state.range) {
+        state.cacheByRange[targetRange] = snap
         state.snapshot = snap
         render()
         showToast('已重置峰值记录')
@@ -993,20 +1086,20 @@
   }
 
   async function boot() {
-    document.querySelectorAll('#range-bar .seg-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
+    const rangeBar = document.getElementById('range-bar')
+    if (rangeBar) {
+      rangeBar.addEventListener('click', (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('.seg-btn') : null
+        if (!btn) return
         const r = btn.getAttribute('data-range')
-        if (r && r !== state.range) {
-          state.range = r
-          saveUiPrefs()
-          render()
-          void loadSnapshot(false)
-        }
+        if (r) switchRange(r)
       })
-    })
+    }
 
     const refreshBtn = document.getElementById('btn-refresh')
-    if (refreshBtn) refreshBtn.addEventListener('click', () => void loadSnapshot(true))
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', () => void requestRangeSnapshot(state.range, true))
+    }
 
     const exportBtn = document.getElementById('btn-export')
     if (exportBtn) exportBtn.addEventListener('click', () => exportCsvNow())
@@ -1027,7 +1120,7 @@
     if (orca.storage) {
       try {
         const prefs = await orca.storage.get('pulse.uiPrefs')
-        if (prefs && typeof prefs === 'object') {
+        if (prefs && typeof prefs === 'object' && !state.userTouchedBeforePrefs) {
           if (
             prefs.range === 'today' ||
             prefs.range === '7d' ||
@@ -1054,12 +1147,17 @@
     }
 
     orca.on('theme', () => render())
-    orca.on('agent.status.changed', () => void loadSnapshot(false))
     orca.plugin.on('pulse.updated', (payload) => {
-      if (payload && payload.snapshot && payload.snapshot.range === state.range) {
-        state.snapshot = payload.snapshot
+      if (!payload || !payload.snapshot) return
+      const snap = payload.snapshot
+      state.cacheByRange = { [snap.range]: snap }
+      if (snap.range === state.range) {
+        const prevSig = snapshotSignature(state.snapshot)
+        state.snapshot = snap
         state.loading = false
-        render()
+        if (snapshotSignature(snap) !== prevSig) {
+          render()
+        }
       }
     })
     orca.plugin.on('pulse.command', (payload) => {
@@ -1070,7 +1168,7 @@
     })
 
     render()
-    await loadSnapshot(false)
+    await requestRangeSnapshot(state.range, false)
   }
 
   void boot()

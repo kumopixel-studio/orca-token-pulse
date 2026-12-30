@@ -1,4 +1,6 @@
-// Shared panel <-> worker contract for Token Pulse v2.
+// Shared panel <-> worker contract for Token Pulse.
+// Strictly statistical & historical usage/throughput telemetry — no live agent process/running tracking.
+
 export type TimeRangeKey = 'today' | '7d' | '30d' | 'all'
 
 export type TelemetrySourceKind =
@@ -60,30 +62,22 @@ export type TokenTotals = {
 }
 
 export type PulseThroughputMetrics = {
-  /** Sliding-window output tok/s from live generation within last 60s or active Orca token delta. */
-  liveOutputTokPerSec: number
-  /** Sliding-window total tok/s (prefill + decode) within last 60s. */
-  liveTotalTokPerSec: number
   /** Weighted average output tok/s across timed turns in selected range. */
   avgOutputTokPerSec: number
-  /** Weighted average pure streaming decode tok/s when firstToken timestamps exist. */
+  /** Weighted average pure streaming decode tok/s when firstToken timestamps exist in selected range. */
   avgDecodeTokPerSec: number | null
-  /** Median (P50) per-turn output tok/s. */
+  /** Median (P50) per-turn output tok/s in selected range. */
   p50OutputTokPerSec: number
-  /** 95th percentile (P95) per-turn output tok/s. */
+  /** 95th percentile (P95) per-turn output tok/s in selected range. */
   p95OutputTokPerSec: number
-  /** Highest observed single-turn output tok/s (respects peak reset watermark). */
+  /** Highest observed single-turn output tok/s in selected range (respects peak reset watermark). */
   peakOutputTokPerSec: number
-  /** Weighted average total tok/s (input + cache + output / durationSec). */
+  /** Weighted average total tok/s (input + cache + output / durationSec) in selected range. */
   avgTotalTokPerSec: number
-  /** Median Time-To-First-Token in ms when available. */
+  /** Median Time-To-First-Token in ms when available in selected range. */
   medianTtftMs: number | null
-  /** Count of turns with valid duration measurements. */
+  /** Count of turns with valid duration measurements in selected range. */
   timedTurnCount: number
-  /** Epoch ms of most recent token activity on this computer. */
-  lastActiveAtMs: number | null
-  /** True when an agent in Orca is working or token logs updated within last 20 seconds. */
-  isLiveGenerating: boolean
 }
 
 export type AgentBreakdownRow = {
@@ -95,8 +89,6 @@ export type AgentBreakdownRow = {
   peakOutputTokPerSec: number
   /** Share of activeTokens across all agents in selected range (0..1). */
   shareRatio: number
-  lastActiveAtMs: number | null
-  activeInOrca: number
 }
 
 export type ModelBreakdownRow = {
@@ -148,18 +140,14 @@ export type SessionSummaryRow = {
   outputTokens: number
   cachedInputTokens: number
   avgOutputTokPerSec: number
-  running: boolean
 }
 
-export type LiveSeriesPoint = {
+export type RangeSeriesPoint = {
   timestampMs: number
   outputTokPerSec: number
-  totalTokPerSec: number
   outputTokens: number
-  activeTokens: number
-  agent: string
-  agentLabel: string
-  model: string
+  turnCount: number
+  label: string
 }
 
 export type SourceAuditItem = {
@@ -186,13 +174,8 @@ export type PulseSnapshot = {
   daily: DailyPoint[]
   environments: EnvironmentBreakdownRow[]
   recentSessions: SessionSummaryRow[]
-  recentSeries: LiveSeriesPoint[]
-  orcaLiveAgents: {
-    working: number
-    waiting: number
-    total: number
-    focusedWorkspace: string | null
-  }
+  /** Time-ordered throughput points spanning the selected `range` (bucketed smoothly when >40 turns). */
+  rangeSeries: RangeSeriesPoint[]
   sources: SourceAuditItem[]
 }
 
@@ -231,7 +214,7 @@ declare module 'orca' {
     }
   }
   interface PluginPanelEvents {
-    'pulse.updated': { snapshot: PulseSnapshot }
+    'pulse.updated': { range: TimeRangeKey; snapshot: PulseSnapshot }
     'pulse.command': { commandId: string }
   }
 }

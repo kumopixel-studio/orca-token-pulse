@@ -9,7 +9,7 @@
   <body>
     <div class="app">
       <header class="topbar">
-        <div class="seg" id="range-bar" role="tablist" aria-label="统计周期">
+        <div class="seg seg-range" id="range-bar" role="tablist" aria-label="统计周期">
           <button type="button" class="seg-btn" data-range="today">今日</button>
           <button type="button" class="seg-btn active" data-range="7d">7天</button>
           <button type="button" class="seg-btn" data-range="30d">30天</button>
@@ -17,7 +17,7 @@
         </div>
 
         <div class="icon-actions">
-          <button type="button" class="icon-btn" id="btn-refresh" title="立即增量刷新 (Ctrl+Shift+U)" aria-label="刷新">
+          <button type="button" class="icon-btn" id="btn-refresh" title="刷新统计 (Ctrl+Shift+U)" aria-label="刷新">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 12a9 9 0 1 1-2.64-6.36" />
               <polyline points="21 3 21 9 15 9" />
@@ -46,12 +46,12 @@
         </div>
       </header>
 
-      <div id="toast" class="toast hidden" role="status"></div>
-
       <section id="sources-drawer" class="drawer hidden" aria-label="数据源开关"></section>
 
       <main id="root" class="main"></main>
     </div>
+
+    <div id="toast" class="toast hidden" role="status"></div>
 
     <script src="panel.js"></script>
   </body>

@@ -1,4 +1,4 @@
-// Restrained, Orca-native formatting helpers for status bar and worker commands.
+// Calm, static Orca-native formatting helpers for status bar and worker commands.
 
 import type { PulseSettingsConfig, PulseSnapshot, TimeRangeKey } from './protocol'
 
@@ -32,25 +32,19 @@ export function formatRangeLabel(range: TimeRangeKey): string {
   }
 }
 
-/**
- * Orca-native restrained status bar formatting:
- * - Compact `"72 tok/s · 2.4M"` using actual active tokens (not billions of repeated cache hits)
- * - Quiet neutral `activity` icon when idle; dynamically lit `accent` + `zap` when actively generating
- */
 export function buildStatusBarPayload(
   snapshot: PulseSnapshot,
   mode: PulseSettingsConfig['statusBarMode']
 ): {
   id: string
   text: string
-  icon: 'zap' | 'activity'
-  tone: 'accent' | 'neutral'
+  icon: 'activity'
+  tone: 'neutral'
   tooltip: string
   visible: true
 } {
   const tp = snapshot.throughput
-  const primaryRate = tp.liveOutputTokPerSec > 0 ? tp.liveOutputTokPerSec : tp.avgOutputTokPerSec
-  const rateText = formatTokPerSec(primaryRate)
+  const rateText = formatTokPerSec(tp.avgOutputTokPerSec)
 
   const todayActive = snapshot.todayTotals.activeTokens
   const activeCount = todayActive > 0 ? todayActive : snapshot.totals.activeTokens
@@ -63,9 +57,7 @@ export function buildStatusBarPayload(
 
   const todayCache = snapshot.todayTotals.cachedInputTokens
   const tooltip = [
-    tp.isLiveGenerating
-      ? `实时 ${tp.liveOutputTokPerSec > 0 ? tp.liveOutputTokPerSec.toFixed(1) : tp.avgOutputTokPerSec.toFixed(1)} tok/s`
-      : `均值 ${tp.avgOutputTokPerSec.toFixed(1)} tok/s · P95 ${tp.p95OutputTokPerSec.toFixed(1)} tok/s`,
+    `均值 ${tp.avgOutputTokPerSec.toFixed(1)} tok/s · P95 ${tp.p95OutputTokPerSec.toFixed(1)} tok/s`,
     `今日实际消耗 ${formatCompactTokens(todayActive)} (输出 ${formatCompactTokens(snapshot.todayTotals.outputTokens)})`,
     todayCache > 0 ? `缓存复用 ${formatCompactTokens(todayCache)}` : `${snapshot.agents.length} Agents`
   ]
@@ -75,8 +67,8 @@ export function buildStatusBarPayload(
   return {
     id: 'token-pulse-meter',
     text,
-    icon: tp.isLiveGenerating ? 'zap' : 'activity',
-    tone: tp.isLiveGenerating ? 'accent' : 'neutral',
+    icon: 'activity',
+    tone: 'neutral',
     tooltip,
     visible: true
   }
