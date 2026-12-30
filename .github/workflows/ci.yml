@@ -14,11 +14,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Verify manifest, assets, templates, and panel boundaries
+      - name: Verify manifest, assets, and module boundaries
         run: node scripts/verify-repo.mjs
-      - name: Check JS syntax of custom editor and scripts
+      - name: Check JS syntax of panel and scripts
         run: |
-          node --check editor/dashboard.js
+          node --check panel/panel.js
           node --check scripts/verify-repo.mjs
 
   release:
@@ -39,9 +39,8 @@ jobs:
             CHANGELOG.md \
             LICENSE \
             assets \
-            src \
-            editor \
-            templates
+            panel \
+            src
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

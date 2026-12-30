@@ -1,11 +1,11 @@
-// Integration tests for Token Pulse trusted-worker over Orca's mockHost.
+// Integration tests for Token Pulse v2 trusted-worker over Orca's mockHost.
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { createActivate, deactivate } from './worker'
 
-test('worker computes live tok/s, updates status bar, handles source toggles, and records zero refusals', async () => {
+test('worker computes activeTokens & live tok/s, updates restrained status bar, and records zero refusals', async () => {
   const root = join(tmpdir(), `orca-token-pulse-worker-${Date.now()}`)
   const home = join(root, 'home')
   const fixedNow = Date.parse('2026-12-30T06:00:10.000Z')
@@ -104,36 +104,31 @@ test('worker computes live tok/s, updates status bar, handles source toggles, an
     const worker = await mountWorker(workerModule, { host })
 
     const snap = await worker.request('pulse.getSnapshot', { range: 'today' })
-    // 10450 (Codex) + 1550 (Copilot via Orca history) = 12000
-    assert.equal(snap.totals.totalTokens, 12_000)
-    // 450 output tokens / 5.0s = 90.0 tok/s
+    // Active tokens: Codex (2000 uncached + 450 output = 2450) + Copilot (1550) = 4000
+    assert.equal(snap.totals.activeTokens, 4_000)
+    assert.equal(snap.totals.cachedInputTokens, 8_000)
     assert.equal(snap.throughput.avgOutputTokPerSec, 90)
     assert.equal(snap.throughput.liveOutputTokPerSec, 90)
-    assert.equal(snap.throughput.peakOutputTokPerSec, 90)
 
-    // Verify status bar updated with live tok/s
     const sbCalls = host.callsOf('statusBar.update')
     assert.ok(sbCalls.length >= 1)
+    assert.equal((sbCalls[0] as unknown as { text?: string })?.text, '90 tok/s · 4.0K')
 
-    // Command summary string
     const summaryText = await worker.command('token-pulse.showSummary')
-    assert.ok(typeof summaryText === 'string' && summaryText.includes('90.0 tok/s'))
+    assert.ok(typeof summaryText === 'string' && summaryText.includes('90 tok/s'))
 
-    // Reset peak sets peakResetAtMs to fixedNow (after 06:00:05Z), clearing historical peak
     const afterReset = await worker.request('pulse.resetPeak', { range: 'today' })
     assert.equal(afterReset.throughput.peakOutputTokPerSec, 0)
 
-    // Toggle Codex source off -> leaves only Copilot fallback (1550 tokens)
     const afterDisable = await worker.request('pulse.setSourceEnabled', {
       settingKey: 'enableCodex',
       enabled: false,
       range: 'today'
     })
-    assert.equal(afterDisable.totals.totalTokens, 1_550)
+    assert.equal(afterDisable.totals.activeTokens, 1_550)
 
-    // CSV export
     const csvOut = await worker.request('pulse.exportCsv', { range: 'today' })
-    assert.ok(csvOut.csv.includes('GitHub Copilot'))
+    assert.ok(csvOut.csv.includes('ActiveTokens'))
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

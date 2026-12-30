@@ -1,4 +1,4 @@
-// Policy & Terms-of-Service compliance guard, path redaction, and public pricing metadata.
+// Policy & Terms-of-Service compliance guard, path redaction, and agent display labels.
 // Enforces strict boundaries:
 // 1. Read-only access to user-owned local transcript/telemetry logs only.
 // 2. Hard blocklist against all credential, OAuth token, cookie, keyring, and secret files.
@@ -122,62 +122,10 @@ const KNOWN_AGENT_LABELS: Record<string, string> = {
   dsh: 'DSH Agent',
   jcode: 'JCode',
   hermes: 'Hermes',
-  otel: 'OpenTelemetry / JSONL'
+  otel: 'OpenTelemetry'
 }
 
 export function formatAgentLabel(agent: string): string {
   const key = (agent || 'unknown').trim().toLowerCase()
   return KNOWN_AGENT_LABELS[key] ?? (agent || 'Unknown Agent')
-}
-
-type ModelPricingPerMillion = {
-  input: number
-  cachedInput: number
-  cacheWrite: number
-  output: number
-}
-
-/**
- * Local-only fallback USD estimation per 1M tokens based on public API list pricing,
- * used strictly when the local log entry does not already carry an explicit `cost` value.
- */
-export function estimatePublicModelCostUsd(
-  model: string,
-  inputTokens: number,
-  cachedInputTokens: number,
-  cacheWriteTokens: number,
-  outputTokens: number
-): number {
-  const m = (model || '').toLowerCase()
-  let rate: ModelPricingPerMillion = { input: 2.5, cachedInput: 0.25, cacheWrite: 3.0, output: 10.0 }
-
-  if (m.includes('free')) {
-    return 0
-  } else if (m.includes('opus')) {
-    rate = { input: 5.0, cachedInput: 0.5, cacheWrite: 6.25, output: 25.0 }
-  } else if (m.includes('sonnet')) {
-    rate = { input: 3.0, cachedInput: 0.3, cacheWrite: 3.75, output: 15.0 }
-  } else if (m.includes('haiku')) {
-    rate = { input: 0.8, cachedInput: 0.08, cacheWrite: 1.0, output: 4.0 }
-  } else if (m.includes('gpt-5') || m.includes('gpt-6') || m.includes('codex')) {
-    rate = { input: 2.0, cachedInput: 0.5, cacheWrite: 2.0, output: 8.0 }
-  } else if (m.includes('o3') || m.includes('o4-mini') || m.includes('gpt-4.1-mini')) {
-    rate = { input: 1.1, cachedInput: 0.275, cacheWrite: 1.1, output: 4.4 }
-  } else if (m.includes('flash')) {
-    rate = { input: 0.3, cachedInput: 0.03, cacheWrite: 0.3, output: 2.5 }
-  } else if (m.includes('gemini') || m.includes('carbon') || m.includes('neon') || m.includes('helium')) {
-    rate = { input: 1.25, cachedInput: 0.125, cacheWrite: 1.25, output: 10.0 }
-  } else if (m.includes('deepseek')) {
-    rate = { input: 0.28, cachedInput: 0.028, cacheWrite: 0.28, output: 0.42 }
-  } else if (m.includes('qwen') || m.includes('kimi') || m.includes('glm')) {
-    rate = { input: 0.6, cachedInput: 0.06, cacheWrite: 0.6, output: 2.4 }
-  }
-
-  const usd =
-    (inputTokens * rate.input +
-      cachedInputTokens * rate.cachedInput +
-      cacheWriteTokens * rate.cacheWrite +
-      outputTokens * rate.output) /
-    1_000_000
-  return Math.round(usd * 1_000_000) / 1_000_000
 }

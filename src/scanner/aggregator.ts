@@ -1,4 +1,5 @@
-// Pure multi-agent token & tok/s aggregation, deduplication, and export formatters.
+// Pure multi-agent token & tok/s aggregation, deduplication, and CSV export.
+// Separates actual active token consumption (input + cacheWrite + output) from repeated KV-cache reads.
 
 import type {
   AgentBreakdownRow,
@@ -14,7 +15,7 @@ import type {
   TokenTotals,
   UsageTurnRecord
 } from '../protocol'
-import { estimatePublicModelCostUsd, formatAgentLabel } from './compliance'
+import { formatAgentLabel } from './compliance'
 
 export type OrcaHistorySessionInput = {
   sessionId: string
@@ -46,7 +47,6 @@ export type BuildSnapshotParams = {
   }
   liveDeltaSamples: readonly LiveTokenDeltaSample[]
   sources: readonly SourceAuditItem[]
-  credentialFilesBlocked: number
   range: TimeRangeKey
   nowMs: number
   peakResetAtMs: number
@@ -54,7 +54,7 @@ export type BuildSnapshotParams = {
 }
 
 const UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
-const MAX_PLAUSIBLE_OUTPUT_TOK_PER_SEC = 1000
+const MAX_PLAUSIBLE_OUTPUT_TOK_PER_SEC = 650
 const LIVE_WINDOW_MS = 60_000
 const ACTIVE_RECENT_MS = 20_000
 
@@ -107,8 +107,8 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
   let cacheWriteTokens = 0
   let outputTokens = 0
   let reasoningTokens = 0
+  let activeTokens = 0
   let totalTokens = 0
-  let estimatedCostUsd = 0
   const sessions = new Set<string>()
 
   for (const r of records) {
@@ -117,16 +117,8 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
     cacheWriteTokens += r.cacheWriteTokens
     outputTokens += r.outputTokens
     reasoningTokens += r.reasoningTokens
+    activeTokens += r.activeTokens
     totalTokens += r.totalTokens
-    estimatedCostUsd +=
-      r.costUsd ??
-      estimatePublicModelCostUsd(
-        r.model,
-        r.inputTokens,
-        r.cachedInputTokens,
-        r.cacheWriteTokens,
-        r.outputTokens
-      )
     sessions.add(`${r.agent}:${r.sessionId}`)
   }
 
@@ -139,9 +131,9 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
     cacheWriteTokens,
     outputTokens,
     reasoningTokens,
+    activeTokens,
     totalTokens,
     cacheHitRate,
-    estimatedCostUsd: Math.round(estimatedCostUsd * 10_000) / 10_000,
     turnCount: records.length,
     sessionCount: sessions.size
   }
@@ -205,14 +197,12 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     orcaLiveAgents,
     liveDeltaSamples,
     sources,
-    credentialFilesBlocked,
     range,
     nowMs,
     peakResetAtMs,
     scanDurationMs
   } = params
 
-  // Index local sessions by exact sessionId and embedded UUID to prevent double counting with Orca history
   const knownSessionKeys = new Set<string>()
   const runningSessionKeys = new Set<string>()
 
@@ -249,7 +239,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       source: 'orca-history',
       environment: isWsl ? 'wsl' : 'local',
       sessionId: os.sessionId,
-      model: `${agent} (orca-session)`,
+      model: `${agent}`,
       timestampMs: os.updatedAt || os.createdAt || nowMs,
       durationMs: null,
       decodeDurationMs: null,
@@ -259,8 +249,8 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       cacheWriteTokens: 0,
       outputTokens: 0,
       reasoningTokens: 0,
-      totalTokens: os.totalTokens,
-      costUsd: null
+      activeTokens: os.totalTokens,
+      totalTokens: os.totalTokens
     })
   }
 
@@ -284,7 +274,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   const totals = computeTotals(rangeRecords)
   const todayTotals = computeTotals(todayRecords)
 
-  // Throughput metrics on selected range + live 60s window across all records
   const rangeSamples = extractTimedSamples(rangeRecords)
   let sumOut = 0
   let sumTotal = 0
@@ -318,7 +307,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   peakCandidates.sort((a, b) => a - b)
   ttfts.sort((a, b) => a - b)
 
-  // Live 60s sliding window across all merged records
   const allSamples = extractTimedSamples(mergedRecords)
   const liveTurnSamples = allSamples.filter(
     (s) => s.record.timestampMs >= nowMs - LIVE_WINDOW_MS && s.record.timestampMs <= nowMs + 10_000
@@ -339,9 +327,9 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       liveTotalTokPerSec = round1(lTot / lSec)
     }
   } else {
-    // Fallback to live token delta samples from running Orca sessions
     const activeDeltas = liveDeltaSamples.filter(
-      (d) => d.timestampMs >= nowMs - LIVE_WINDOW_MS && d.deltaTokens > 0 && d.deltaDurationMs >= 500
+      (d) =>
+        d.timestampMs >= nowMs - LIVE_WINDOW_MS && d.deltaTokens > 0 && d.deltaDurationMs >= 500
     )
     if (activeDeltas.length > 0) {
       let dTok = 0
@@ -385,7 +373,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     isLiveGenerating
   }
 
-  // Per-Agent breakdown
+  // Per-Agent breakdown ranked by actual activeTokens
   const byAgentMap = new Map<string, UsageTurnRecord[]>()
   for (const r of rangeRecords) {
     let arr = byAgentMap.get(r.agent)
@@ -409,15 +397,17 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       label: formatAgentLabel(agent),
       totals: agentTotals,
       avgOutputTokPerSec: speed.avg,
+      p95OutputTokPerSec: speed.p95,
       peakOutputTokPerSec: speed.peak,
-      shareRatio: totals.totalTokens > 0 ? round3(agentTotals.totalTokens / totals.totalTokens) : 0,
+      shareRatio:
+        totals.activeTokens > 0 ? round3(agentTotals.activeTokens / totals.activeTokens) : 0,
       lastActiveAtMs: agentLast,
       activeInOrca: orcaLiveAgents.workingByAgent[agent] ?? 0
     })
   }
-  agents.sort((a, b) => b.totals.totalTokens - a.totals.totalTokens)
+  agents.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
 
-  // Per-Model breakdown
+  // Per-Model breakdown ranked by actual activeTokens
   const byModelMap = new Map<string, UsageTurnRecord[]>()
   for (const r of rangeRecords) {
     const key = r.model || 'unknown'
@@ -442,12 +432,13 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       avgOutputTokPerSec: speed.avg,
       p95OutputTokPerSec: speed.p95,
       peakOutputTokPerSec: speed.peak,
-      shareRatio: totals.totalTokens > 0 ? round3(modelTotals.totalTokens / totals.totalTokens) : 0
+      shareRatio:
+        totals.activeTokens > 0 ? round3(modelTotals.activeTokens / totals.activeTokens) : 0
     })
   }
-  models.sort((a, b) => b.totals.totalTokens - a.totals.totalTokens)
+  models.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
 
-  // Daily series (always cover up to last 30 days or selected range for charts)
+  // Daily series
   const byDateMap = new Map<string, UsageTurnRecord[]>()
   for (const r of rangeRecords) {
     const dKey = localDateKey(r.timestampMs)
@@ -465,10 +456,11 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     const speed = computeWeightedOutputTokPerSec(list)
     const byAgent: Record<string, number> = {}
     for (const item of list) {
-      byAgent[item.agent] = (byAgent[item.agent] ?? 0) + item.totalTokens
+      byAgent[item.agent] = (byAgent[item.agent] ?? 0) + item.activeTokens
     }
     daily.push({
       date,
+      activeTokens: dTotals.activeTokens,
       totalTokens: dTotals.totalTokens,
       outputTokens: dTotals.outputTokens,
       inputTokens: dTotals.inputTokens,
@@ -481,7 +473,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   }
   daily.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
 
-  // Environment breakdown (Host OS vs WSL)
   const environments: EnvironmentBreakdownRow[] = (['local', 'wsl'] as const)
     .map((env) => {
       const list = rangeRecords.filter((r) => r.environment === env)
@@ -489,7 +480,8 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       const speed = computeWeightedOutputTokPerSec(list)
       return {
         environment: env,
-        label: env === 'local' ? '本机原生环境 (Host OS)' : 'WSL 虚拟机子系统 (WSL)',
+        label: env === 'local' ? '本机原生' : 'WSL 子系统',
+        activeTokens: envTotals.activeTokens,
         totalTokens: envTotals.totalTokens,
         outputTokens: envTotals.outputTokens,
         avgOutputTokPerSec: speed.avg,
@@ -499,7 +491,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     })
     .filter((e) => e.turnCount > 0 || e.environment === 'local')
 
-  // Recent sessions table (top 80 newest in range)
   const bySessionMap = new Map<string, UsageTurnRecord[]>()
   for (const r of rangeRecords) {
     const sKey = `${r.agent}::${r.environment}::${r.sessionId}`
@@ -516,10 +507,12 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     const first = list[0]!
     let updatedAtMs = first.timestampMs
     let latestModel = first.model
+    let activeTokens = 0
     let totalTokens = 0
     let outputTokens = 0
     let cachedInputTokens = 0
     for (const item of list) {
+      activeTokens += item.activeTokens
       totalTokens += item.totalTokens
       outputTokens += item.outputTokens
       cachedInputTokens += item.cachedInputTokens
@@ -544,6 +537,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       model: latestModel,
       updatedAtMs,
       turnCount: list.length,
+      activeTokens,
       totalTokens,
       outputTokens,
       cachedInputTokens,
@@ -552,18 +546,16 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     })
   }
   recentSessions.sort((a, b) => b.updatedAtMs - a.updatedAtMs)
-  const cappedSessions = recentSessions.slice(0, 80)
 
-  // Recent 48 timed turns chronologically for sparklines & throughput curve
   const sortedSamples = [...allSamples].sort(
     (a, b) => a.record.timestampMs - b.record.timestampMs
   )
-  const recentSeries: LiveSeriesPoint[] = sortedSamples.slice(-48).map((s) => ({
+  const recentSeries: LiveSeriesPoint[] = sortedSamples.slice(-56).map((s) => ({
     timestampMs: s.record.timestampMs,
     outputTokPerSec: round1(s.outputTokPerSec),
     totalTokPerSec: round1(s.totalTokPerSec),
     outputTokens: s.record.outputTokens,
-    totalTokens: s.record.totalTokens,
+    activeTokens: s.record.activeTokens,
     agent: s.record.agent,
     agentLabel: s.record.agentLabel,
     model: s.record.model
@@ -580,7 +572,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     models: models.slice(0, 50),
     daily,
     environments,
-    recentSessions: cappedSessions,
+    recentSessions: recentSessions.slice(0, 80),
     recentSeries,
     orcaLiveAgents: {
       working: orcaLiveAgents.working,
@@ -588,42 +580,31 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       total: orcaLiveAgents.total,
       focusedWorkspace: orcaLiveAgents.focusedWorkspace
     },
-    sources: enrichedSources,
-    complianceSummary: {
-      networkRequestsMade: 0,
-      credentialFilesBlocked,
-      contentFieldsRetained: 0,
-      readOnlyMode: true
-    }
+    sources: enrichedSources
   }
 }
 
 function escapeCsvCell(value: string | number): string {
   const s = String(value)
-  if (/[",\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`
-  }
-  return s
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
 export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
   const header = [
-    'Type',
+    'Category',
     'Name',
     'Agent',
-    'Environment',
     'AvgOutputTokPerSec',
+    'P95OutputTokPerSec',
     'PeakOutputTokPerSec',
+    'ActiveTokens',
     'OutputTokens',
-    'InputTokens',
-    'CachedInputTokens',
+    'NewInputTokens',
     'CacheWriteTokens',
-    'ReasoningTokens',
-    'TotalTokens',
+    'CacheReadTokens',
     'CacheHitRate',
     'Turns',
-    'Sessions',
-    'EstimatedCostUSD'
+    'Sessions'
   ].join(',')
 
   const rows: string[] = [header]
@@ -633,19 +614,17 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         'Agent',
         a.label,
         a.agent,
-        'all',
         a.avgOutputTokPerSec,
+        a.p95OutputTokPerSec,
         a.peakOutputTokPerSec,
+        a.totals.activeTokens,
         a.totals.outputTokens,
         a.totals.inputTokens,
-        a.totals.cachedInputTokens,
         a.totals.cacheWriteTokens,
-        a.totals.reasoningTokens,
-        a.totals.totalTokens,
+        a.totals.cachedInputTokens,
         a.totals.cacheHitRate,
         a.totals.turnCount,
-        a.totals.sessionCount,
-        a.totals.estimatedCostUsd
+        a.totals.sessionCount
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -658,19 +637,17 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         'Model',
         m.model,
         m.agents.join('+'),
-        'all',
         m.avgOutputTokPerSec,
+        m.p95OutputTokPerSec,
         m.peakOutputTokPerSec,
+        m.totals.activeTokens,
         m.totals.outputTokens,
         m.totals.inputTokens,
-        m.totals.cachedInputTokens,
         m.totals.cacheWriteTokens,
-        m.totals.reasoningTokens,
-        m.totals.totalTokens,
+        m.totals.cachedInputTokens,
         m.totals.cacheHitRate,
         m.totals.turnCount,
-        m.totals.sessionCount,
-        m.totals.estimatedCostUsd
+        m.totals.sessionCount
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -683,18 +660,16 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         'Daily',
         d.date,
         'all',
-        'all',
         d.avgOutputTokPerSec,
         0,
+        0,
+        d.activeTokens,
         d.outputTokens,
         d.inputTokens,
-        d.cachedInputTokens,
         d.cacheWriteTokens,
-        0,
-        d.totalTokens,
+        d.cachedInputTokens,
         0,
         d.turnCount,
-        0,
         0
       ]
         .map(escapeCsvCell)

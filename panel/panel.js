@@ -1,0 +1,1077 @@
+// Token Pulse v2 minimalist HTML/SVG sidebar panel.
+// Talks directly to src/worker.ts via window.orca.plugin; zero external network, zero dependencies.
+
+(function () {
+  const AGENT_COLORS = {
+    codex: '#2563eb',
+    claude: '#d97706',
+    antigravity: '#7c3aed',
+    gemini: '#0891b2',
+    opencode: '#059669',
+    pi: '#db2777',
+    cline: '#4f46e5',
+    'roo-code': '#0d9488',
+    copilot: '#6366f1'
+  }
+  const FALLBACK_COLORS = ['#2563eb', '#059669', '#7c3aed', '#d97706', '#0891b2', '#db2777']
+
+  const SOURCE_TOGGLES = [
+    { key: 'enableClaudeCode', label: 'Claude Code' },
+    { key: 'enableCodex', label: 'OpenAI Codex' },
+    { key: 'enableGeminiAntigravity', label: 'Antigravity & Gemini' },
+    { key: 'enableOpenCode', label: 'OpenCode' },
+    { key: 'enablePi', label: 'Pi Agent' },
+    { key: 'enableVsCodeAgents', label: 'Cline / Roo / Kilo' },
+    { key: 'enableWslScan', label: 'WSL 子系统' },
+    { key: 'enableOrcaHistoryFallback', label: 'Orca 会话补充' }
+  ]
+
+  const state = {
+    range: '7d',
+    tab: 'agents', // 'agents' | 'models' | 'daily' | 'sessions'
+    modelSort: 'tokens', // 'tokens' | 'speed'
+    sessionQuery: '',
+    drawerOpen: false,
+    loading: true,
+    snapshot: null,
+    selectedDayIdx: -1
+  }
+
+  function colorForAgent(agent, idx) {
+    return AGENT_COLORS[agent] || FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
+  }
+
+  function fmtTok(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0'
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B'
+    if (n >= 1e7) return (n / 1e6).toFixed(1) + 'M'
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M'
+    if (n >= 1e4) return (n / 1e3).toFixed(1) + 'K'
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'
+    return String(Math.round(n))
+  }
+
+  function fmtRateNum(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0'
+    if (n >= 1000) return (n / 1000).toFixed(1) + 'K'
+    if (n >= 100) return String(Math.round(n))
+    return n.toFixed(1)
+  }
+
+  function fmtPct(r) {
+    if (typeof r !== 'number' || !Number.isFinite(r) || r <= 0) return '0%'
+    const pct = Math.min(1, r) * 100
+    return (pct >= 10 ? Math.round(pct) : pct.toFixed(1)) + '%'
+  }
+
+  function fmtRelTime(ms) {
+    if (!ms) return ''
+    const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000))
+    if (diffSec < 15) return '刚刚'
+    if (diffSec < 60) return diffSec + '秒前'
+    const min = Math.floor(diffSec / 60)
+    if (min < 60) return min + '分钟前'
+    const hr = Math.floor(min / 60)
+    if (hr < 24) return hr + '小时前'
+    const day = Math.floor(hr / 24)
+    return day + '天前'
+  }
+
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag)
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined) continue
+        if (k === 'className') node.className = String(v)
+        else if (k === 'textContent') node.textContent = String(v)
+        else if (k === 'onclick' && typeof v === 'function') node.addEventListener('click', v)
+        else node.setAttribute(k, String(v))
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const c of children) {
+        if (typeof c === 'string') node.appendChild(document.createTextNode(c))
+        else if (c) node.appendChild(c)
+      }
+    }
+    return node
+  }
+
+  function svgEl(tag, attrs, children) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag)
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== null && v !== undefined) node.setAttribute(k, String(v))
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const c of children) {
+        if (typeof c === 'string') node.appendChild(document.createTextNode(c))
+        else if (c) node.appendChild(c)
+      }
+    }
+    return node
+  }
+
+  let toastTimer = null
+  function showToast(msg) {
+    const t = document.getElementById('toast')
+    if (!t) return
+    t.textContent = msg
+    t.classList.remove('hidden')
+    if (toastTimer) clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => t.classList.add('hidden'), 2600)
+  }
+
+  function saveUiPrefs() {
+    if (typeof orca !== 'undefined' && orca.storage) {
+      void orca.storage
+        .set('pulse.uiPrefs', {
+          range: state.range,
+          tab: state.tab,
+          modelSort: state.modelSort
+        })
+        .catch(() => {})
+    }
+  }
+
+  function buildCsvFromSnapshot(snap) {
+    const esc = (v) => {
+      const s = String(v)
+      return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s
+    }
+    const rows = [
+      [
+        'Category',
+        'Name',
+        'Agent',
+        'AvgOutputTokPerSec',
+        'P95OutputTokPerSec',
+        'ActiveTokens',
+        'OutputTokens',
+        'NewInputTokens',
+        'CacheReadTokens',
+        'CacheHitRate',
+        'Turns',
+        'Sessions'
+      ].join(',')
+    ]
+    for (const a of snap.agents) {
+      rows.push(
+        [
+          'Agent',
+          a.label,
+          a.agent,
+          a.avgOutputTokPerSec,
+          a.p95OutputTokPerSec,
+          a.totals.activeTokens,
+          a.totals.outputTokens,
+          a.totals.inputTokens,
+          a.totals.cachedInputTokens,
+          a.totals.cacheHitRate,
+          a.totals.turnCount,
+          a.totals.sessionCount
+        ]
+          .map(esc)
+          .join(',')
+      )
+    }
+    for (const m of snap.models) {
+      rows.push(
+        [
+          'Model',
+          m.model,
+          m.agents.join('+'),
+          m.avgOutputTokPerSec,
+          m.p95OutputTokPerSec,
+          m.totals.activeTokens,
+          m.totals.outputTokens,
+          m.totals.inputTokens,
+          m.totals.cachedInputTokens,
+          m.totals.cacheHitRate,
+          m.totals.turnCount,
+          m.totals.sessionCount
+        ]
+          .map(esc)
+          .join(',')
+      )
+    }
+    return rows.join('\n') + '\n'
+  }
+
+  // Smooth monotone cubic SVG path so curves never overshoot below 0
+  function buildSmoothPath(coords) {
+    if (coords.length === 0) return ''
+    if (coords.length === 1) return `M ${coords[0][0].toFixed(1)} ${coords[0][1].toFixed(1)}`
+    let d = `M ${coords[0][0].toFixed(1)} ${coords[0][1].toFixed(1)}`
+    for (let i = 0; i < coords.length - 1; i++) {
+      const p0 = coords[i]
+      const p1 = coords[i + 1]
+      const midX = ((p0[0] + p1[0]) / 2).toFixed(1)
+      d += ` C ${midX} ${p0[1].toFixed(1)}, ${midX} ${p1[1].toFixed(1)}, ${p1[0].toFixed(1)} ${p1[1].toFixed(1)}`
+    }
+    return d
+  }
+
+  function renderThroughputCard(snap) {
+    const tp = snap.throughput
+    const series = snap.recentSeries || []
+    const heroRate = tp.liveOutputTokPerSec > 0 ? tp.liveOutputTokPerSec : tp.avgOutputTokPerSec
+
+    const card = el('section', { className: 'card' }, [])
+
+    const topRow = el('div', { className: 'card-top' }, [
+      el('div', { className: 'label-row' }, [
+        el('span', { className: 'status-dot' + (tp.isLiveGenerating ? ' live' : '') }),
+        el('span', { textContent: '生成速率' })
+      ]),
+      tp.peakOutputTokPerSec > 0
+        ? el('button', {
+            type: 'button',
+            className: 'ghost-pill',
+            title: '点击重置峰值记录',
+            textContent: `峰值 ${fmtRateNum(tp.peakOutputTokPerSec)}`,
+            onclick: () => void resetPeak()
+          })
+        : null
+    ])
+    card.appendChild(topRow)
+
+    const heroRow = el('div', { className: 'hero-row' }, [
+      el('div', { className: 'hero-main' }, [
+        el('span', { className: 'hero-num', textContent: fmtRateNum(heroRate) }),
+        el('span', { className: 'hero-unit', textContent: 'tok/s' }),
+        el('span', {
+          className: 'tag ' + (tp.liveOutputTokPerSec > 0 ? 'tag-live' : ''),
+          textContent: tp.liveOutputTokPerSec > 0 ? '实时 60s' : '输出均值'
+        })
+      ]),
+      tp.lastActiveAtMs
+        ? el('span', { className: 'meta-note', textContent: fmtRelTime(tp.lastActiveAtMs) })
+        : null
+    ])
+    card.appendChild(heroRow)
+
+    if (series.length >= 2) {
+      const W = 340
+      const H = 78
+      const padX = 6
+      const padTop = 10
+      const padBot = 8
+      const plotW = W - padX * 2
+      const plotH = H - padTop - padBot
+
+      const sortedVals = series.map((p) => p.outputTokPerSec).sort((a, b) => a - b)
+      const p92 = sortedVals[Math.min(sortedVals.length - 1, Math.floor(sortedVals.length * 0.92))] || 10
+      const absMax = sortedVals[sortedVals.length - 1] || 10
+      const maxY = Math.max(10, absMax > p92 * 2.2 ? p92 * 1.35 : absMax * 1.12)
+
+      const xAt = (i) => padX + (i / (series.length - 1)) * plotW
+      const yAt = (v) => padTop + plotH - (Math.min(maxY, Math.max(0, v)) / maxY) * plotH
+
+      const coords = series.map((p, i) => [xAt(i), yAt(p.outputTokPerSec)])
+      const lineD = buildSmoothPath(coords)
+      const lastPt = coords[coords.length - 1]
+      const firstPt = coords[0]
+      const areaD = `${lineD} L ${lastPt[0].toFixed(1)} ${(H - 2).toFixed(1)} L ${firstPt[0].toFixed(1)} ${(H - 2).toFixed(1)} Z`
+
+      const avgY = tp.avgOutputTokPerSec > 0 ? yAt(tp.avgOutputTokPerSec) : null
+      const hoverLine = svgEl('line', {
+        x1: '0',
+        y1: '4',
+        x2: '0',
+        y2: String(H - 4),
+        stroke: 'var(--tp-muted-fg)',
+        'stroke-width': '1',
+        'stroke-dasharray': '2 2',
+        opacity: '0'
+      })
+      const hoverDot = svgEl('circle', {
+        cx: lastPt[0].toFixed(1),
+        cy: lastPt[1].toFixed(1),
+        r: '3.2',
+        fill: 'var(--tp-accent-line)'
+      })
+
+      const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' }, [
+        svgEl('defs', {}, [
+          svgEl('linearGradient', { id: 'tpArea', x1: '0', y1: '0', x2: '0', y2: '1' }, [
+            svgEl('stop', { offset: '0%', 'stop-color': 'var(--tp-accent-line)', 'stop-opacity': '0.24' }),
+            svgEl('stop', { offset: '100%', 'stop-color': 'var(--tp-accent-line)', 'stop-opacity': '0.01' })
+          ])
+        ]),
+        avgY !== null
+          ? svgEl('line', {
+              x1: String(padX),
+              y1: avgY.toFixed(1),
+              x2: String(W - padX),
+              y2: avgY.toFixed(1),
+              stroke: 'var(--tp-green)',
+              'stroke-width': '1',
+              'stroke-dasharray': '3 3',
+              'stroke-opacity': '0.55'
+            })
+          : null,
+        svgEl('path', { d: areaD, fill: 'url(#tpArea)' }),
+        svgEl('path', {
+          d: lineD,
+          fill: 'none',
+          stroke: 'var(--tp-accent-line)',
+          'stroke-width': '1.8',
+          'stroke-linecap': 'round'
+        }),
+        hoverLine,
+        hoverDot
+      ])
+
+      const defaultScrubLeft = `最近 ${series.length} 轮推理测速`
+      const defaultScrubRight =
+        tp.avgDecodeTokPerSec !== null ? `流式解码 ${fmtRateNum(tp.avgDecodeTokPerSec)} tok/s` : ''
+      const scrubLeftEl = el('span', { textContent: defaultScrubLeft })
+      const scrubRightEl = el('span', { className: 'mono', textContent: defaultScrubRight })
+      const scrubBar = el('div', { className: 'scrub-bar' }, [scrubLeftEl, scrubRightEl])
+
+      const chartBox = el('div', { className: 'chart-box' }, [svg])
+      chartBox.addEventListener('mousemove', (ev) => {
+        const rect = chartBox.getBoundingClientRect()
+        if (rect.width <= 0) return
+        const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width))
+        const idx = Math.min(series.length - 1, Math.max(0, Math.round(ratio * (series.length - 1))))
+        const pt = coords[idx]
+        const item = series[idx]
+        hoverLine.setAttribute('x1', pt[0].toFixed(1))
+        hoverLine.setAttribute('x2', pt[0].toFixed(1))
+        hoverLine.setAttribute('opacity', '0.65')
+        hoverDot.setAttribute('cx', pt[0].toFixed(1))
+        hoverDot.setAttribute('cy', pt[1].toFixed(1))
+        scrubLeftEl.textContent = `${item.agentLabel} · ${item.model}`
+        scrubRightEl.textContent = `${item.outputTokPerSec.toFixed(1)} tok/s · ${fmtTok(item.outputTokens)}`
+      })
+      chartBox.addEventListener('mouseleave', () => {
+        hoverLine.setAttribute('opacity', '0')
+        hoverDot.setAttribute('cx', lastPt[0].toFixed(1))
+        hoverDot.setAttribute('cy', lastPt[1].toFixed(1))
+        scrubLeftEl.textContent = defaultScrubLeft
+        scrubRightEl.textContent = defaultScrubRight
+      })
+
+      card.appendChild(chartBox)
+      card.appendChild(scrubBar)
+    }
+
+    const fourthLabel = tp.medianTtftMs !== null ? '首字 TTFT' : '总吞吐'
+    const fourthVal =
+      tp.medianTtftMs !== null
+        ? tp.medianTtftMs >= 1000
+          ? (tp.medianTtftMs / 1000).toFixed(1) + 's'
+          : tp.medianTtftMs + 'ms'
+        : fmtRateNum(tp.avgTotalTokPerSec) + '/s'
+
+    const strip = el('div', { className: 'stat-strip' }, [
+      el('div', { className: 'stat-cell' }, [
+        el('span', { className: 'stat-k', textContent: '均值' }),
+        el('span', { className: 'stat-v', textContent: fmtRateNum(tp.avgOutputTokPerSec) })
+      ]),
+      el('div', { className: 'stat-cell' }, [
+        el('span', { className: 'stat-k', textContent: '中位 P50' }),
+        el('span', { className: 'stat-v', textContent: fmtRateNum(tp.p50OutputTokPerSec) })
+      ]),
+      el('div', { className: 'stat-cell' }, [
+        el('span', { className: 'stat-k', textContent: 'P95' }),
+        el('span', { className: 'stat-v', textContent: fmtRateNum(tp.p95OutputTokPerSec) })
+      ]),
+      el('div', { className: 'stat-cell' }, [
+        el('span', { className: 'stat-k', textContent: fourthLabel }),
+        el('span', { className: 'stat-v', textContent: fourthVal })
+      ])
+    ])
+    card.appendChild(strip)
+
+    return card
+  }
+
+  function renderConsumptionCard(snap) {
+    const tot = snap.totals
+    const todayAct = snap.todayTotals.activeTokens
+    const activeDenom = Math.max(1, tot.activeTokens)
+    const outPct = Math.max(tot.outputTokens > 0 ? 4 : 0, (tot.outputTokens / activeDenom) * 100)
+    const writePct = Math.max(
+      tot.cacheWriteTokens > 0 ? 3 : 0,
+      (tot.cacheWriteTokens / activeDenom) * 100
+    )
+    const inPct = Math.max(0, 100 - outPct - writePct)
+
+    return el('section', { className: 'card' }, [
+      el('div', { className: 'card-top' }, [
+        el('div', {
+          className: 'label-row',
+          title: '实际消耗 = 新增输入 + 缓存写入 + 模型生成输出（不含上下文缓存重复命中）'
+        }, [el('span', { textContent: '实际消耗 Token' })]),
+        el('span', {
+          className: 'tag',
+          textContent: `今日 ${fmtTok(todayAct)}`
+        })
+      ]),
+      el('div', { className: 'hero-row' }, [
+        el('div', { className: 'hero-main' }, [
+          el('span', { className: 'hero-num', textContent: fmtTok(tot.activeTokens) }),
+          tot.cacheHitRate > 0
+            ? el('span', {
+                className: 'tag tag-live',
+                title: `上下文缓存复用 ${fmtTok(tot.cachedInputTokens)} Tokens`,
+                textContent: `缓存命中 ${fmtPct(tot.cacheHitRate)}`
+              })
+            : null
+        ]),
+        el('span', {
+          className: 'meta-note',
+          textContent: `${tot.sessionCount} 会话 · ${fmtTok(tot.turnCount)} 轮`
+        })
+      ]),
+      tot.activeTokens > 0
+        ? el('div', { className: 'comp-track' }, [
+            outPct > 0
+              ? el('div', {
+                  className: 'comp-seg',
+                  title: `生成输出 ${fmtTok(tot.outputTokens)}`,
+                  style: `width:${outPct.toFixed(1)}%;background:var(--tp-accent-line)`
+                })
+              : null,
+            inPct > 0
+              ? el('div', {
+                  className: 'comp-seg',
+                  title: `新增输入 ${fmtTok(tot.inputTokens)}`,
+                  style: `width:${inPct.toFixed(1)}%;background:color-mix(in srgb, var(--tp-accent-line) 42%, var(--tp-muted-fg))`
+                })
+              : null,
+            writePct > 0
+              ? el('div', {
+                  className: 'comp-seg',
+                  title: `缓存写入 ${fmtTok(tot.cacheWriteTokens)}`,
+                  style: `width:${writePct.toFixed(1)}%;background:#f59e0b`
+                })
+              : null
+          ])
+        : null,
+      el('div', { className: 'kv-grid' }, [
+        el('div', { className: 'kv-item' }, [
+          el('span', { className: 'kv-k', textContent: '生成输出' }),
+          el('span', {
+            className: 'kv-v',
+            style: 'color:var(--tp-accent-line)',
+            textContent: fmtTok(tot.outputTokens)
+          })
+        ]),
+        el('div', { className: 'kv-item' }, [
+          el('span', { className: 'kv-k', textContent: '新增输入' }),
+          el('span', {
+            className: 'kv-v',
+            textContent: fmtTok(tot.inputTokens + tot.cacheWriteTokens)
+          })
+        ]),
+        el('div', { className: 'kv-item' }, [
+          el('span', { className: 'kv-k', textContent: '缓存复用' }),
+          el('span', {
+            className: 'kv-v',
+            style: 'color:var(--tp-green)',
+            textContent: fmtTok(tot.cachedInputTokens)
+          })
+        ]),
+        el('div', { className: 'kv-item' }, [
+          el('span', { className: 'kv-k', textContent: '其中思考' }),
+          el('span', { className: 'kv-v', textContent: fmtTok(tot.reasoningTokens) })
+        ])
+      ])
+    ])
+  }
+
+  function renderAgentsList(snap) {
+    if (!snap.agents || snap.agents.length === 0) {
+      return el('div', { className: 'empty-box', textContent: '所选时间周期内暂无 Agent 记录' })
+    }
+    return el(
+      'div',
+      { className: 'list' },
+      snap.agents.map((a, idx) => {
+        const color = colorForAgent(a.agent, idx)
+        const pct = Math.min(100, Math.max(2, a.shareRatio * 100))
+        return el('div', { className: 'item-card' }, [
+          el('div', { className: 'item-head' }, [
+            el('div', { className: 'item-title' }, [
+              el('span', { className: 'swatch', style: `background:${color}` }),
+              el('span', { className: 'item-title-text', textContent: a.label }),
+              a.activeInOrca > 0
+                ? el('span', { className: 'tag tag-live', textContent: '运行中' })
+                : null
+            ]),
+            el('div', { className: 'item-nums' }, [
+              a.avgOutputTokPerSec > 0
+                ? el('span', {
+                    className: 'item-rate',
+                    textContent: `${fmtRateNum(a.avgOutputTokPerSec)} tok/s`
+                  })
+                : null,
+              el('span', { className: 'item-primary', textContent: fmtTok(a.totals.activeTokens) })
+            ])
+          ]),
+          el('div', { className: 'slim-track' }, [
+            el('div', { className: 'slim-fill', style: `width:${pct.toFixed(1)}%;background:${color}` })
+          ]),
+          el('div', { className: 'item-sub' }, [
+            el('span', {
+              textContent: `输出 ${fmtTok(a.totals.outputTokens)} · 缓存复用 ${fmtTok(a.totals.cachedInputTokens)}`
+            }),
+            el('span', { className: 'mono', textContent: `${a.totals.sessionCount} 会话` })
+          ])
+        ])
+      })
+    )
+  }
+
+  function renderModelsList(snap) {
+    if (!snap.models || snap.models.length === 0) {
+      return el('div', { className: 'empty-box', textContent: '所选周期内暂无模型记录' })
+    }
+
+    const list = [...snap.models]
+    if (state.modelSort === 'speed') {
+      list.sort((a, b) => b.avgOutputTokPerSec - a.avgOutputTokPerSec)
+    } else {
+      list.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
+    }
+
+    let maxMetric = 1
+    for (const m of list) {
+      const val = state.modelSort === 'speed' ? m.avgOutputTokPerSec : m.totals.activeTokens
+      if (val > maxMetric) maxMetric = val
+    }
+
+    const sortToggle = el('div', { className: 'toolbar-inline' }, [
+      el('span', { className: 'meta-note', textContent: `共 ${list.length} 个模型` }),
+      el('div', { className: 'seg' }, [
+        el('button', {
+          type: 'button',
+          className: 'seg-btn' + (state.modelSort === 'tokens' ? ' active' : ''),
+          textContent: '按消耗',
+          onclick: () => {
+            state.modelSort = 'tokens'
+            saveUiPrefs()
+            render()
+          }
+        }),
+        el('button', {
+          type: 'button',
+          className: 'seg-btn' + (state.modelSort === 'speed' ? ' active' : ''),
+          textContent: '按速率',
+          onclick: () => {
+            state.modelSort = 'speed'
+            saveUiPrefs()
+            render()
+          }
+        })
+      ])
+    ])
+
+    const cards = list.slice(0, 25).map((m, idx) => {
+      const val = state.modelSort === 'speed' ? m.avgOutputTokPerSec : m.totals.activeTokens
+      const pct = Math.min(100, Math.max(2, (val / maxMetric) * 100))
+      const barColor =
+        state.modelSort === 'speed' ? 'var(--tp-green)' : FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
+
+      return el('div', { className: 'item-card' }, [
+        el('div', { className: 'item-head' }, [
+          el('div', { className: 'item-title', title: m.model }, [
+            el('span', { className: 'item-title-text mono', textContent: m.model })
+          ]),
+          el('div', { className: 'item-nums' }, [
+            m.avgOutputTokPerSec > 0
+              ? el('span', {
+                  className: 'item-rate',
+                  textContent: `${fmtRateNum(m.avgOutputTokPerSec)} tok/s`
+                })
+              : null,
+            el('span', { className: 'item-primary', textContent: fmtTok(m.totals.activeTokens) })
+          ])
+        ]),
+        el('div', { className: 'slim-track' }, [
+          el('div', { className: 'slim-fill', style: `width:${pct.toFixed(1)}%;background:${barColor}` })
+        ]),
+        el('div', { className: 'item-sub' }, [
+          el('span', { textContent: m.agents.join(' · ') }),
+          el('span', {
+            className: 'mono',
+            textContent:
+              m.p95OutputTokPerSec > 0
+                ? `P95 ${fmtRateNum(m.p95OutputTokPerSec)} · 输出 ${fmtTok(m.totals.outputTokens)}`
+                : `输出 ${fmtTok(m.totals.outputTokens)}`
+          })
+        ])
+      ])
+    })
+
+    return el('div', { className: 'list' }, [sortToggle, ...cards])
+  }
+
+  function renderDailyView(snap) {
+    const days = snap.daily || []
+    if (days.length === 0) {
+      return el('div', { className: 'empty-box', textContent: '所选周期内暂无按日趋势' })
+    }
+
+    const recentDays = days.slice(-21)
+    let maxAct = 1
+    for (const d of recentDays) {
+      if (d.activeTokens > maxAct) maxAct = d.activeTokens
+    }
+
+    const W = 340
+    const H = 84
+    const padX = 6
+    const padY = 8
+    const plotW = W - padX * 2
+    const plotH = H - padY * 2
+    const slotW = plotW / recentDays.length
+    const barW = Math.max(4, Math.min(18, slotW * 0.66))
+
+    const activeIdx =
+      state.selectedDayIdx >= 0 && state.selectedDayIdx < recentDays.length
+        ? state.selectedDayIdx
+        : recentDays.length - 1
+    const selDay = recentDays[activeIdx]
+
+    const readoutLeft = el('span', {
+      className: 'mono',
+      textContent: selDay ? `${selDay.date} · 实际 ${fmtTok(selDay.activeTokens)}` : ''
+    })
+    const readoutRight = el('span', {
+      className: 'mono',
+      textContent: selDay
+        ? `输出 ${fmtTok(selDay.outputTokens)} · ${fmtRateNum(selDay.avgOutputTokPerSec)} tok/s`
+        : ''
+    })
+
+    const rects = recentDays.map((d, i) => {
+      const h = Math.max(3, (d.activeTokens / maxAct) * plotH)
+      const x = padX + i * slotW + (slotW - barW) / 2
+      const y = padY + plotH - h
+      const rect = svgEl('rect', {
+        x: x.toFixed(1),
+        y: y.toFixed(1),
+        width: barW.toFixed(1),
+        height: h.toFixed(1),
+        rx: '2',
+        fill: 'var(--tp-accent-line)',
+        'fill-opacity': i === activeIdx ? '0.95' : '0.42',
+        style: 'cursor:pointer'
+      })
+      rect.addEventListener('mouseenter', () => {
+        state.selectedDayIdx = i
+        readoutLeft.textContent = `${d.date} · 实际 ${fmtTok(d.activeTokens)}`
+        readoutRight.textContent = `输出 ${fmtTok(d.outputTokens)} · ${fmtRateNum(d.avgOutputTokPerSec)} tok/s`
+        rects.forEach((r, idx) => r.setAttribute('fill-opacity', idx === i ? '0.95' : '0.42'))
+      })
+      return rect
+    })
+
+    const chartCard = el('div', { className: 'card' }, [
+      el('div', { className: 'chart-box', style: 'height:84px' }, [
+        svgEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' }, rects)
+      ]),
+      el('div', { className: 'scrub-bar' }, [readoutLeft, readoutRight])
+    ])
+
+    const rows = [...days]
+      .reverse()
+      .slice(0, 20)
+      .map((d) =>
+        el('div', { className: 'item-card' }, [
+          el('div', { className: 'item-head' }, [
+            el('span', { className: 'mono', style: 'font-weight:600', textContent: d.date }),
+            el('div', { className: 'item-nums' }, [
+              d.avgOutputTokPerSec > 0
+                ? el('span', {
+                    className: 'item-rate',
+                    textContent: `${fmtRateNum(d.avgOutputTokPerSec)} tok/s`
+                  })
+                : null,
+              el('span', { className: 'item-primary', textContent: fmtTok(d.activeTokens) })
+            ])
+          ]),
+          el('div', { className: 'item-sub' }, [
+            el('span', {
+              textContent: `输出 ${fmtTok(d.outputTokens)} · 缓存复用 ${fmtTok(d.cachedInputTokens)}`
+            }),
+            el('span', { className: 'mono', textContent: `${d.turnCount} 轮` })
+          ])
+        ])
+      )
+
+    return el('div', { className: 'list' }, [chartCard, ...rows])
+  }
+
+  function renderSessionsView(snap) {
+    const q = state.sessionQuery.trim().toLowerCase()
+    const filtered = (snap.recentSessions || []).filter((s) => {
+      if (!q) return true
+      return (
+        s.agentLabel.toLowerCase().includes(q) ||
+        s.model.toLowerCase().includes(q) ||
+        s.environment.toLowerCase().includes(q) ||
+        s.sessionId.toLowerCase().includes(q)
+      )
+    })
+
+    const searchInput = el('input', {
+      type: 'search',
+      className: 'search-input',
+      placeholder: '搜索 Agent、模型或 WSL...',
+      value: state.sessionQuery
+    })
+    searchInput.addEventListener('input', (e) => {
+      state.sessionQuery = e.target.value || ''
+      const listContainer = document.getElementById('sessions-list-body')
+      if (listContainer) {
+        listContainer.textContent = ''
+        listContainer.appendChild(buildSessionCards(snap))
+      }
+    })
+
+    const body = el('div', { id: 'sessions-list-body' }, [buildSessionCards(snap, filtered)])
+    return el('div', { className: 'list' }, [searchInput, body])
+  }
+
+  function buildSessionCards(snap, prefiltered) {
+    const q = state.sessionQuery.trim().toLowerCase()
+    const list =
+      prefiltered ||
+      (snap.recentSessions || []).filter((s) => {
+        if (!q) return true
+        return (
+          s.agentLabel.toLowerCase().includes(q) ||
+          s.model.toLowerCase().includes(q) ||
+          s.environment.toLowerCase().includes(q) ||
+          s.sessionId.toLowerCase().includes(q)
+        )
+      })
+
+    if (list.length === 0) {
+      return el('div', { className: 'empty-box', textContent: '无匹配会话记录' })
+    }
+
+    return el(
+      'div',
+      { className: 'list' },
+      list.slice(0, 40).map((s, idx) =>
+        el('div', { className: 'item-card' }, [
+          el('div', { className: 'item-head' }, [
+            el('div', { className: 'item-title' }, [
+              el('span', {
+                className: s.running ? 'status-dot live' : 'swatch',
+                style: s.running ? '' : `background:${colorForAgent(s.agent, idx)}`
+              }),
+              el('span', {
+                className: 'item-title-text',
+                textContent: s.agentLabel + (s.environment === 'wsl' ? ' · WSL' : '')
+              })
+            ]),
+            el('div', { className: 'item-nums' }, [
+              s.avgOutputTokPerSec > 0
+                ? el('span', {
+                    className: 'item-rate',
+                    textContent: `${fmtRateNum(s.avgOutputTokPerSec)} tok/s`
+                  })
+                : null,
+              el('span', { className: 'item-primary', textContent: fmtTok(s.activeTokens) })
+            ])
+          ]),
+          el('div', { className: 'item-sub' }, [
+            el('span', {
+              className: 'mono',
+              style: 'overflow:hidden;text-overflow:ellipsis',
+              textContent: s.model
+            }),
+            el('span', { textContent: `${s.turnCount} 轮 · ${fmtRelTime(s.updatedAtMs)}` })
+          ])
+        ])
+      )
+    )
+  }
+
+  function renderSourcesDrawer() {
+    const drawer = document.getElementById('sources-drawer')
+    const btn = document.getElementById('btn-sources')
+    if (!drawer) return
+    drawer.classList.toggle('hidden', !state.drawerOpen)
+    if (btn) btn.classList.toggle('active', state.drawerOpen)
+    if (!state.drawerOpen) return
+
+    drawer.textContent = ''
+    drawer.appendChild(
+      el('div', { className: 'drawer-head' }, [
+        el('span', { textContent: '统计数据源' }),
+        el('span', { textContent: '只读本地日志' })
+      ])
+    )
+
+    const sources = (state.snapshot && state.snapshot.sources) || []
+    for (const item of SOURCE_TOGGLES) {
+      const matched = sources.filter((s) => s.settingKey === item.key)
+      const enabled = matched.length > 0 ? matched[0].enabled : true
+      const records = matched.reduce((acc, s) => acc + (s.recordCount || 0), 0)
+      const detected = matched.some((s) => s.detected)
+
+      const toggleBtn = el('button', {
+        type: 'button',
+        className: 'toggle' + (enabled ? ' on' : ''),
+        'aria-pressed': String(enabled),
+        onclick: () => void toggleSource(item.key, !enabled)
+      })
+
+      drawer.appendChild(
+        el('div', { className: 'source-row' }, [
+          el('div', { className: 'source-left' }, [
+            el('span', { className: 'source-name', textContent: item.label }),
+            el('span', {
+              className: 'source-count',
+              textContent: !enabled ? '已关' : records > 0 ? `${records}` : detected ? '0' : ''
+            })
+          ]),
+          toggleBtn
+        ])
+      )
+    }
+
+    drawer.appendChild(
+      el('div', { className: 'drawer-foot' }, [
+        el('span', { textContent: '0 网络请求 · 自动跳过凭证密钥' }),
+        state.snapshot
+          ? el('span', { className: 'mono', textContent: `${state.snapshot.scanDurationMs}ms` })
+          : null
+      ])
+    )
+  }
+
+  function render() {
+    document.querySelectorAll('#range-bar .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-range') === state.range)
+    })
+    renderSourcesDrawer()
+
+    const root = document.getElementById('root')
+    if (!root) return
+    root.textContent = ''
+
+    if (!state.snapshot) {
+      root.appendChild(
+        el('div', {
+          className: 'empty-box',
+          textContent: state.loading ? '正在扫描本机 Agent 日志...' : '暂无可用遥测数据'
+        })
+      )
+      return
+    }
+
+    const snap = state.snapshot
+    root.appendChild(renderThroughputCard(snap))
+    root.appendChild(renderConsumptionCard(snap))
+
+    const tabs = [
+      { id: 'agents', label: `Agent (${snap.agents.length})` },
+      { id: 'models', label: '模型' },
+      { id: 'daily', label: '按日' },
+      { id: 'sessions', label: '会话' }
+    ]
+
+    const nav = el(
+      'nav',
+      { className: 'subtabs', role: 'tablist' },
+      tabs.map((t) =>
+        el('button', {
+          type: 'button',
+          className: 'subtab' + (state.tab === t.id ? ' active' : ''),
+          textContent: t.label,
+          onclick: () => {
+            state.tab = t.id
+            saveUiPrefs()
+            render()
+          }
+        })
+      )
+    )
+    root.appendChild(nav)
+
+    if (state.tab === 'models') root.appendChild(renderModelsList(snap))
+    else if (state.tab === 'daily') root.appendChild(renderDailyView(snap))
+    else if (state.tab === 'sessions') root.appendChild(renderSessionsView(snap))
+    else root.appendChild(renderAgentsList(snap))
+
+    if (snap.environments && snap.environments.some((e) => e.environment === 'wsl' && e.turnCount > 0)) {
+      const wslEnv = snap.environments.find((e) => e.environment === 'wsl')
+      if (wslEnv) {
+        root.appendChild(
+          el('div', { className: 'footer-line' }, [
+            el('span', { textContent: `含 WSL 子系统 ${wslEnv.sessionCount} 会话` }),
+            el('span', { className: 'mono', textContent: fmtTok(wslEnv.activeTokens) })
+          ])
+        )
+      }
+    }
+  }
+
+  async function loadSnapshot(forceRescan) {
+    if (typeof orca === 'undefined' || !orca.plugin) return
+    const refreshBtn = document.getElementById('btn-refresh')
+    if (forceRescan && refreshBtn) refreshBtn.classList.add('spinning')
+    state.loading = true
+
+    try {
+      const snap = await orca.plugin.request('pulse.getSnapshot', {
+        range: state.range,
+        forceRescan: Boolean(forceRescan)
+      })
+      if (snap) {
+        state.snapshot = snap
+        state.selectedDayIdx = -1
+        if (forceRescan) showToast(`已刷新（${snap.scanDurationMs}ms）`)
+      }
+    } catch (err) {
+      showToast('加载失败：' + (err && err.message ? err.message : String(err)))
+    } finally {
+      state.loading = false
+      if (refreshBtn) refreshBtn.classList.remove('spinning')
+      render()
+    }
+  }
+
+  async function toggleSource(settingKey, enabled) {
+    if (typeof orca === 'undefined' || !orca.plugin) return
+    try {
+      const snap = await orca.plugin.request('pulse.setSourceEnabled', {
+        settingKey,
+        enabled,
+        range: state.range
+      })
+      if (snap) {
+        state.snapshot = snap
+        render()
+      }
+    } catch (err) {
+      showToast('切换失败：' + (err && err.message ? err.message : String(err)))
+    }
+  }
+
+  async function resetPeak() {
+    if (typeof orca === 'undefined' || !orca.plugin) return
+    try {
+      const snap = await orca.plugin.request('pulse.resetPeak', { range: state.range })
+      if (snap) {
+        state.snapshot = snap
+        render()
+        showToast('已重置峰值记录')
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function exportCsvNow() {
+    if (!state.snapshot) return
+    const csv = buildCsvFromSnapshot(state.snapshot)
+    const dateTag = new Date(state.snapshot.generatedAtMs).toISOString().slice(0, 10)
+    if (typeof orca !== 'undefined' && orca.files && typeof orca.files.saveAs === 'function') {
+      void orca.files
+        .saveAs({
+          suggestedName: `token-pulse-${state.range}-${dateTag}.csv`,
+          mimeType: 'text/csv;charset=utf-8',
+          data: csv
+        })
+        .then((res) => {
+          if (res && res.status === 'saved') showToast('CSV 已导出')
+        })
+        .catch(() => {})
+    }
+  }
+
+  async function boot() {
+    document.querySelectorAll('#range-bar .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const r = btn.getAttribute('data-range')
+        if (r && r !== state.range) {
+          state.range = r
+          saveUiPrefs()
+          render()
+          void loadSnapshot(false)
+        }
+      })
+    })
+
+    const refreshBtn = document.getElementById('btn-refresh')
+    if (refreshBtn) refreshBtn.addEventListener('click', () => void loadSnapshot(true))
+
+    const exportBtn = document.getElementById('btn-export')
+    if (exportBtn) exportBtn.addEventListener('click', () => exportCsvNow())
+
+    const sourcesBtn = document.getElementById('btn-sources')
+    if (sourcesBtn) {
+      sourcesBtn.addEventListener('click', () => {
+        state.drawerOpen = !state.drawerOpen
+        renderSourcesDrawer()
+      })
+    }
+
+    if (typeof orca === 'undefined') {
+      render()
+      return
+    }
+
+    if (orca.storage) {
+      try {
+        const prefs = await orca.storage.get('pulse.uiPrefs')
+        if (prefs && typeof prefs === 'object') {
+          if (
+            prefs.range === 'today' ||
+            prefs.range === '7d' ||
+            prefs.range === '30d' ||
+            prefs.range === 'all'
+          ) {
+            state.range = prefs.range
+          }
+          if (
+            prefs.tab === 'agents' ||
+            prefs.tab === 'models' ||
+            prefs.tab === 'daily' ||
+            prefs.tab === 'sessions'
+          ) {
+            state.tab = prefs.tab
+          }
+          if (prefs.modelSort === 'tokens' || prefs.modelSort === 'speed') {
+            state.modelSort = prefs.modelSort
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    orca.on('theme', () => render())
+    orca.on('agent.status.changed', () => void loadSnapshot(false))
+    orca.plugin.on('pulse.updated', (payload) => {
+      if (payload && payload.snapshot && payload.snapshot.range === state.range) {
+        state.snapshot = payload.snapshot
+        state.loading = false
+        render()
+      }
+    })
+    orca.plugin.on('pulse.command', (payload) => {
+      if (payload && payload.commandId === 'token-pulse.showSummary') {
+        state.tab = 'agents'
+        render()
+      }
+    })
+
+    render()
+    await loadSnapshot(false)
+  }
+
+  void boot()
+})()

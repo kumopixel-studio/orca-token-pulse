@@ -52,7 +52,6 @@ type ScanTarget = {
   enabled: boolean
   environment: ExecutionEnvironment
   rootPath: string
-  policyNote: string
   kind:
     | 'claude-jsonl'
     | 'codex-jsonl'
@@ -67,7 +66,7 @@ type ScanTarget = {
     | 'otel-jsonl'
 }
 
-const MAX_READ_BYTES = 24 * 1024 * 1024 // Cap single transcript read at 24 MiB for worker responsiveness
+const MAX_READ_BYTES = 24 * 1024 * 1024
 
 export const DEFAULT_PULSE_SETTINGS: PulseSettingsConfig = {
   defaultRange: '7d',
@@ -92,11 +91,6 @@ type MinimalSqliteDb = {
   close(): void
 }
 
-/**
- * Opens an SQLite database strictly in read-only mode using either Bun's built-in `bun:sqlite`
- * (Orca's native bun-aot worker runtime) or Node 22.5+'s built-in `node:sqlite` (`orca plugin test`).
- * Never opens writable connections and never queries credential tables.
- */
 function openReadOnlySqlite(dbPath: string): MinimalSqliteDb | null {
   if (!isCompliantPath(dbPath)) return null
   let runtimeRequire: ((id: string) => Record<string, unknown>) | null = null
@@ -105,7 +99,7 @@ function openReadOnlySqlite(dbPath: string): MinimalSqliteDb | null {
   } catch {
     runtimeRequire = null
   }
-  const dynamicImportOrRequire = (specifier: string): Record<string, unknown> | null => {
+  const tryLoad = (specifier: string): Record<string, unknown> | null => {
     try {
       if (runtimeRequire) return runtimeRequire(specifier)
     } catch {
@@ -114,7 +108,7 @@ function openReadOnlySqlite(dbPath: string): MinimalSqliteDb | null {
     return null
   }
 
-  const bunSqlite = dynamicImportOrRequire('bun:sqlite')
+  const bunSqlite = tryLoad('bun:sqlite')
   if (bunSqlite && typeof bunSqlite.Database === 'function') {
     try {
       const BunDb = bunSqlite.Database as new (
@@ -131,7 +125,7 @@ function openReadOnlySqlite(dbPath: string): MinimalSqliteDb | null {
     }
   }
 
-  const nodeSqlite = dynamicImportOrRequire('node:sqlite')
+  const nodeSqlite = tryLoad('node:sqlite')
   if (nodeSqlite && typeof nodeSqlite.DatabaseSync === 'function') {
     try {
       const NodeDb = nodeSqlite.DatabaseSync as new (
@@ -235,7 +229,6 @@ export class TokenPulseScanner {
           enabled: config.enableClaudeCode && (env !== 'wsl' || config.enableWslScan),
           environment: env,
           rootPath: join(rootHome, '.claude', 'projects'),
-          policyNote: '仅只读解析用户本地 projects/*.jsonl 中的 usage 数值与时间戳，跳过 .credentials.json',
           kind: 'claude-jsonl'
         },
         {
@@ -245,67 +238,60 @@ export class TokenPulseScanner {
           enabled: config.enableCodex && (env !== 'wsl' || config.enableWslScan),
           environment: env,
           rootPath: join(rootHome, '.codex', 'sessions'),
-          policyNote: '仅只读解析本地 rollout JSONL 的 token_usage_record / token_count，跳过 auth.json',
           kind: 'codex-jsonl'
         },
         {
           id: `codex-archived-${suffix}`,
           settingKey: 'enableCodex',
-          label: env === 'wsl' ? 'OpenAI Codex 归档 (WSL)' : 'OpenAI Codex (Archived)',
+          label: env === 'wsl' ? 'Codex 归档 (WSL)' : 'Codex (归档)',
           enabled: config.enableCodex && (env !== 'wsl' || config.enableWslScan),
           environment: env,
           rootPath: join(rootHome, '.codex', 'archived_sessions'),
-          policyNote: '仅只读解析用户本地归档会话中的 token 统计记录',
           kind: 'codex-jsonl'
         },
         {
           id: `antigravity-home-${suffix}`,
           settingKey: 'enableGeminiAntigravity',
-          label: env === 'wsl' ? 'Antigravity (WSL)' : 'Google Antigravity IDE',
+          label: env === 'wsl' ? 'Antigravity (WSL)' : 'Antigravity IDE',
           enabled: config.enableGeminiAntigravity && (env !== 'wsl' || config.enableWslScan),
           environment: env,
           rootPath: join(rootHome, '.gemini', 'antigravity', 'brain'),
-          policyNote: '仅只读解析本地 transcript.jsonl 的 PLANNER_RESPONSE token 计数与步骤耗时',
           kind: 'antigravity-jsonl'
         },
         {
           id: `gemini-cli-${suffix}`,
           settingKey: 'enableGeminiAntigravity',
-          label: env === 'wsl' ? 'Gemini CLI (WSL)' : 'Google Gemini CLI',
+          label: env === 'wsl' ? 'Gemini CLI (WSL)' : 'Gemini CLI',
           enabled: config.enableGeminiAntigravity && (env !== 'wsl' || config.enableWslScan),
           environment: env,
           rootPath: join(rootHome, '.gemini', 'tmp'),
-          policyNote: '仅只读解析本地 chats/session-*.json 中的 tokens 统计字段',
           kind: 'gemini-cli-json'
         },
         {
           id: `opencode-db-${suffix}`,
           settingKey: 'enableOpenCode',
-          label: env === 'wsl' ? 'OpenCode (WSL)' : 'OpenCode (SQLite)',
+          label: env === 'wsl' ? 'OpenCode (WSL)' : 'OpenCode',
           enabled: config.enableOpenCode && (env !== 'wsl' || config.enableWslScan),
           environment: env,
           rootPath: join(rootHome, '.local', 'share', 'opencode', 'opencode.db'),
-          policyNote: '以只读模式查询 session_message 表中的 tokens 与 firstToken/completed 时间，绝不访问 account/credential 表',
           kind: 'opencode-sqlite'
         },
         {
           id: `opencode-storage-${suffix}`,
           settingKey: 'enableOpenCode',
-          label: env === 'wsl' ? 'OpenCode Storage (WSL)' : 'OpenCode (JSON Storage)',
+          label: env === 'wsl' ? 'OpenCode Storage (WSL)' : 'OpenCode Storage',
           enabled: config.enableOpenCode && (env !== 'wsl' || config.enableWslScan),
           environment: env,
           rootPath: join(rootHome, '.local', 'share', 'opencode', 'storage', 'message'),
-          policyNote: '仅只读解析旧版 OpenCode 本地 message JSON 中的 tokens 计数',
           kind: 'opencode-json'
         },
         {
           id: `pi-agent-${suffix}`,
           settingKey: 'enablePi',
-          label: env === 'wsl' ? 'Pi Agent (WSL)' : 'Pi / Oh-My-Pi Agent',
+          label: env === 'wsl' ? 'Pi Agent (WSL)' : 'Pi Agent',
           enabled: config.enablePi && (env !== 'wsl' || config.enableWslScan),
           environment: env,
           rootPath: join(rootHome, '.pi', 'agent', 'sessions'),
-          policyNote: '仅只读解析本地 sessions/**/*.jsonl 中的 assistant usage 与时间戳',
           kind: 'pi-jsonl'
         }
       )
@@ -323,7 +309,6 @@ export class TokenPulseScanner {
           enabled: config.enableClaudeCode,
           environment: 'local',
           rootPath: customClaude,
-          policyNote: '由用户环境变量 CLAUDE_CONFIG_DIR 指定的本地项目会话日志目录',
           kind: 'claude-jsonl'
         })
       }
@@ -335,29 +320,25 @@ export class TokenPulseScanner {
         targets.push({
           id: 'codex-custom-env',
           settingKey: 'enableCodex',
-          label: 'OpenAI Codex ($CODEX_HOME)',
+          label: 'Codex ($CODEX_HOME)',
           enabled: config.enableCodex,
           environment: 'local',
           rootPath: customCodex,
-          policyNote: '由用户环境变量 CODEX_HOME 指定的本地会话目录',
           kind: 'codex-jsonl'
         })
       }
     }
 
-    // Orca-managed Antigravity sessions folder on local host
     targets.push({
       id: 'orca-antigravity-sessions',
       settingKey: 'enableGeminiAntigravity',
-      label: 'Antigravity (Orca Sessions)',
+      label: 'Antigravity (Orca)',
       enabled: config.enableGeminiAntigravity,
       environment: 'local',
       rootPath: join(roaming, 'orca', 'agy-sessions'),
-      policyNote: '仅只读解析本地 brain/**/.system_generated/logs/transcript.jsonl 中的步骤 token 计数',
       kind: 'antigravity-jsonl'
     })
 
-    // VS Code / Cursor / Windsurf local extension task logs (strictly skipping state.vscdb!)
     for (const ideName of ['Code', 'Cursor', 'Windsurf']) {
       const gsRoot = join(roaming, ideName, 'User', 'globalStorage')
       targets.push(
@@ -368,7 +349,6 @@ export class TokenPulseScanner {
           enabled: config.enableVsCodeAgents,
           environment: 'local',
           rootPath: join(gsRoot, 'saoudrizwan.claude-dev', 'tasks'),
-          policyNote: '仅只读解析 tasks/*/ui_messages.json 中的 api_req_started token 计数，严格跳过 state.vscdb',
           kind: 'cline-json'
         },
         {
@@ -378,7 +358,6 @@ export class TokenPulseScanner {
           enabled: config.enableVsCodeAgents,
           environment: 'local',
           rootPath: join(gsRoot, 'rooveterinaryinc.roo-cline', 'tasks'),
-          policyNote: '仅只读解析 tasks/*/ui_messages.json 中的 api_req_started token 计数，严格跳过 state.vscdb',
           kind: 'roo-json'
         },
         {
@@ -388,7 +367,6 @@ export class TokenPulseScanner {
           enabled: config.enableVsCodeAgents,
           environment: 'local',
           rootPath: join(gsRoot, 'kilocode.kilo-code', 'tasks'),
-          policyNote: '仅只读解析 tasks/*/ui_messages.json 中的 api_req_started token 计数，严格跳过 state.vscdb',
           kind: 'kilo-json'
         }
       )
@@ -398,11 +376,10 @@ export class TokenPulseScanner {
       targets.push({
         id: 'custom-otel-jsonl',
         settingKey: 'customOtelJsonlDir',
-        label: '自定义 OpenTelemetry / JSONL 目录',
+        label: 'OpenTelemetry JSONL',
         enabled: true,
         environment: 'local',
         rootPath: config.customOtelJsonlDir.trim(),
-        policyNote: '读取用户显式配置的官方 OpenTelemetry (gen_ai.usage.*) 或 JSONL 导出目录',
         kind: 'otel-jsonl'
       })
     }
@@ -504,7 +481,6 @@ export class TokenPulseScanner {
       return { detected: false, records: [] }
     }
 
-    // Check WAL file mtime too because SQLite in WAL mode updates `.db-wal` before checkpointing `.db`
     let effectiveMtime = 0
     let effectiveSize = 0
     try {
@@ -571,7 +547,7 @@ export class TokenPulseScanner {
       state.mtimeMs = effectiveMtime
       state.size = effectiveSize
     } catch {
-      // Schema variation or transient SQLite busy lock — keep last good snapshot
+      // Keep last good snapshot on transient SQLite lock
     } finally {
       try {
         db.close()
@@ -613,9 +589,7 @@ export class TokenPulseScanner {
             environment: target.environment,
             displayPath: redactDisplayPath(target.rootPath, home),
             fileCount: detectedOnDisk ? 1 : 0,
-            recordCount: targetRecords.length,
-            accessMode: 'read-only-metadata',
-            policyNote: target.policyNote
+            recordCount: targetRecords.length
           })
         }
         continue
@@ -657,7 +631,6 @@ export class TokenPulseScanner {
             6
           )
           for (const f of files) {
-            // Path ends with <conversation-id>/.system_generated/logs/transcript.jsonl
             const convDir = basename(dirname(dirname(dirname(f))))
             targetRecords.push(
               ...this.parseCachedFile(f, (c) =>
@@ -760,7 +733,6 @@ export class TokenPulseScanner {
         allRecords.push(...targetRecords)
       }
 
-      // Only list optional secondary/archived/WSL targets when detected so the compliance list stays crisp
       const isPrimaryLocal =
         target.environment === 'local' &&
         !target.id.includes('archived') &&
@@ -779,29 +751,23 @@ export class TokenPulseScanner {
           environment: target.environment,
           displayPath: redactDisplayPath(target.rootPath, home),
           fileCount: files.length,
-          recordCount: targetRecords.length,
-          accessMode: 'read-only-metadata',
-          policyNote: target.policyNote
+          recordCount: targetRecords.length
         })
       }
     }
 
-    // Append official Orca Agent Session History source entry (populated during aggregation)
     sources.push({
       id: 'orca-history',
       settingKey: 'enableOrcaHistoryFallback',
-      label: 'Orca 官方 Agent Session History API',
+      label: 'Orca 会话补充',
       enabled: config.enableOrcaHistoryFallback,
       detected: false,
       environment: 'orca',
-      displayPath: 'orca.host.call("agent.listSessions")',
+      displayPath: 'agent.listSessions',
       fileCount: 0,
-      recordCount: 0,
-      accessMode: 'read-only-metadata',
-      policyNote: '通过 Orca 官方 history:read 能力补充尚未被本地明细日志覆盖的其他 Agent 总 Token（按 sessionId 自动去重，绝不读取对话内容）'
+      recordCount: 0
     })
 
-    // Deduplicate identical turn IDs (e.g., if a symlink or shared mount overlaps)
     const deduped = new Map<string, UsageTurnRecord>()
     for (const r of allRecords) {
       deduped.set(r.id, r)

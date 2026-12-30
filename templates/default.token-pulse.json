@@ -1,8 +1,0 @@
-{
-  "schemaVersion": 1,
-  "title": "Token Pulse 全机 AI Agent 算力遥测看板",
-  "defaultRange": "30d",
-  "activeTab": "overview",
-  "autoSync": true,
-  "notes": "此文件可在 Orca 宽屏标签页中实时同步并展示全机 AI Agent 的 tok/s 速率曲线、30 天热力图、Agent 占比与模型吞吐排行。"
-}

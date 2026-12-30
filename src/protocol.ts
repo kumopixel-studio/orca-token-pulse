@@ -1,7 +1,5 @@
-// Shared panel <-> editor <-> worker contract for Token Pulse.
+// Shared panel <-> worker contract for Token Pulse v2.
 export type TimeRangeKey = 'today' | '7d' | '30d' | 'all'
-
-export type BreakdownDimension = 'agent' | 'model' | 'daily' | 'environment'
 
 export type TelemetrySourceKind =
   | 'local-jsonl'
@@ -31,7 +29,7 @@ export type UsageTurnRecord = {
   ttftMs: number | null
   /** Non-cached new input tokens. */
   inputTokens: number
-  /** Cache-hit / cached input tokens. */
+  /** Cache-hit / reused context tokens (tracked separately so headline consumption is not inflated). */
   cachedInputTokens: number
   /** Cache creation / write tokens. */
   cacheWriteTokens: number
@@ -39,10 +37,10 @@ export type UsageTurnRecord = {
   outputTokens: number
   /** Thinking / reasoning subset of outputTokens when reported. */
   reasoningTokens: number
-  /** Normalized total tokens: inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens. */
+  /** Actual newly processed + generated tokens: inputTokens + cacheWriteTokens + outputTokens. */
+  activeTokens: number
+  /** Gross context + output tokens including cache hits: activeTokens + cachedInputTokens. */
   totalTokens: number
-  /** Provider-reported or standard public-pricing estimated USD cost. */
-  costUsd: number | null
 }
 
 export type TokenTotals = {
@@ -51,10 +49,12 @@ export type TokenTotals = {
   cacheWriteTokens: number
   outputTokens: number
   reasoningTokens: number
+  /** Actual active consumption (inputTokens + cacheWriteTokens + outputTokens), excluding cache hits. */
+  activeTokens: number
+  /** Gross tokens including repeated cache hits. */
   totalTokens: number
   /** Ratio 0..1: cachedInputTokens / (inputTokens + cachedInputTokens + cacheWriteTokens). */
   cacheHitRate: number
-  estimatedCostUsd: number
   turnCount: number
   sessionCount: number
 }
@@ -91,7 +91,9 @@ export type AgentBreakdownRow = {
   label: string
   totals: TokenTotals
   avgOutputTokPerSec: number
+  p95OutputTokPerSec: number
   peakOutputTokPerSec: number
+  /** Share of activeTokens across all agents in selected range (0..1). */
   shareRatio: number
   lastActiveAtMs: number | null
   activeInOrca: number
@@ -109,6 +111,7 @@ export type ModelBreakdownRow = {
 
 export type DailyPoint = {
   date: string
+  activeTokens: number
   totalTokens: number
   outputTokens: number
   inputTokens: number
@@ -122,6 +125,7 @@ export type DailyPoint = {
 export type EnvironmentBreakdownRow = {
   environment: ExecutionEnvironment
   label: string
+  activeTokens: number
   totalTokens: number
   outputTokens: number
   avgOutputTokPerSec: number
@@ -139,6 +143,7 @@ export type SessionSummaryRow = {
   model: string
   updatedAtMs: number
   turnCount: number
+  activeTokens: number
   totalTokens: number
   outputTokens: number
   cachedInputTokens: number
@@ -151,7 +156,7 @@ export type LiveSeriesPoint = {
   outputTokPerSec: number
   totalTokPerSec: number
   outputTokens: number
-  totalTokens: number
+  activeTokens: number
   agent: string
   agentLabel: string
   model: string
@@ -167,8 +172,6 @@ export type SourceAuditItem = {
   displayPath: string
   fileCount: number
   recordCount: number
-  accessMode: 'read-only-metadata'
-  policyNote: string
 }
 
 export type PulseSnapshot = {
@@ -191,12 +194,6 @@ export type PulseSnapshot = {
     focusedWorkspace: string | null
   }
   sources: SourceAuditItem[]
-  complianceSummary: {
-    networkRequestsMade: 0
-    credentialFilesBlocked: number
-    contentFieldsRetained: 0
-    readOnlyMode: true
-  }
 }
 
 export type PulseSettingsConfig = {
@@ -231,10 +228,6 @@ declare module 'orca' {
     'pulse.exportCsv': {
       input: { range: TimeRangeKey }
       output: { filename: string; csv: string }
-    }
-    'pulse.exportDashboardJson': {
-      input: { range: TimeRangeKey }
-      output: { filename: string; json: string }
     }
   }
   interface PluginPanelEvents {

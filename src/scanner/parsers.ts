@@ -2,10 +2,19 @@
 // Never retains prompt text, assistant prose, tool arguments, or file contents.
 
 import type { ExecutionEnvironment, TelemetrySourceKind, UsageTurnRecord } from '../protocol'
-import { estimatePublicModelCostUsd, formatAgentLabel } from './compliance'
+import { formatAgentLabel } from './compliance'
 
-const MIN_VALID_DURATION_MS = 120
+const MIN_VALID_DURATION_MS = 150
 const MAX_TURN_DURATION_MS = 300_000
+
+const SLOW_BATCH_TOOLS = new Set([
+  'run_command',
+  'search_web',
+  'invoke_subagent',
+  'run_workflow',
+  'schedule',
+  'ask_question'
+])
 
 function toSafeInt(val: unknown): number {
   if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
@@ -47,7 +56,10 @@ function asObj(val: unknown): Record<string, unknown> | null {
     : null
 }
 
-function sourceFor(env: ExecutionEnvironment, base: 'jsonl' | 'sqlite' | 'json' | 'otel'): TelemetrySourceKind {
+function sourceFor(
+  env: ExecutionEnvironment,
+  base: 'jsonl' | 'sqlite' | 'json' | 'otel'
+): TelemetrySourceKind {
   if (base === 'otel') return 'otel-jsonl'
   if (base === 'json') return 'local-json'
   if (env === 'wsl') return base === 'sqlite' ? 'wsl-sqlite' : 'wsl-jsonl'
@@ -56,8 +68,6 @@ function sourceFor(env: ExecutionEnvironment, base: 'jsonl' | 'sqlite' | 'json' 
 
 /**
  * 1. Claude Code JSONL (`~/.claude/projects/**\/*.jsonl`)
- * Deduplicates multi-chunk streaming entries sharing `requestId || message.id`,
- * and measures exact inference time from the immediately preceding `user` / tool_result entry.
  */
 export function parseClaudeJsonl(
   content: string,
@@ -80,7 +90,6 @@ export function parseClaudeJsonl(
     cacheWriteTokens: number
     outputTokens: number
     reasoningTokens: number
-    costUsd: number | null
   }
 
   const turns = new Map<string, PendingClaudeTurn>()
@@ -136,8 +145,6 @@ export function parseClaudeJsonl(
     const explicitDuration = boundedDuration(
       typeof obj.durationMs === 'number' ? obj.durationMs : null
     )
-    const explicitCost =
-      typeof obj.costUSD === 'number' && Number.isFinite(obj.costUSD) ? obj.costUSD : null
 
     const existing = turns.get(reqId)
     if (!existing) {
@@ -153,8 +160,7 @@ export function parseClaudeJsonl(
         cachedInputTokens,
         cacheWriteTokens,
         outputTokens,
-        reasoningTokens,
-        costUsd: explicitCost
+        reasoningTokens
       })
     } else {
       if (ts !== null) {
@@ -162,9 +168,7 @@ export function parseClaudeJsonl(
         if (existing.lastChunkMs === null || ts > existing.lastChunkMs) existing.lastChunkMs = ts
       }
       if (explicitDuration !== null) existing.explicitDurationMs = explicitDuration
-      if (explicitCost !== null) existing.costUsd = explicitCost
       if (model && model !== 'claude') existing.model = model
-      // Final streaming chunk carries cumulative token usage for that message
       if (
         outputTokens >= existing.outputTokens ||
         inputTokens + cachedInputTokens + cacheWriteTokens >
@@ -181,8 +185,8 @@ export function parseClaudeJsonl(
 
   const out: UsageTurnRecord[] = []
   for (const t of turns.values()) {
-    const totalTokens =
-      t.inputTokens + t.cachedInputTokens + t.cacheWriteTokens + t.outputTokens
+    const activeTokens = t.inputTokens + t.cacheWriteTokens + t.outputTokens
+    const totalTokens = activeTokens + t.cachedInputTokens
     if (totalTokens <= 0 || t.lastChunkMs === null) continue
 
     const durationMs =
@@ -215,16 +219,8 @@ export function parseClaudeJsonl(
       cacheWriteTokens: t.cacheWriteTokens,
       outputTokens: t.outputTokens,
       reasoningTokens: t.reasoningTokens,
-      totalTokens,
-      costUsd:
-        t.costUsd ??
-        estimatePublicModelCostUsd(
-          t.model,
-          t.inputTokens,
-          t.cachedInputTokens,
-          t.cacheWriteTokens,
-          t.outputTokens
-        )
+      activeTokens,
+      totalTokens
     })
   }
 
@@ -233,9 +229,6 @@ export function parseClaudeJsonl(
 
 /**
  * 2. OpenAI Codex JSONL (`~/.codex/sessions/**\/*.jsonl` & `archived_sessions`)
- * Primary: `token_usage_record` (logged right when LLM generation finishes, before tool runtime!).
- * Fallback: `event_msg` (`payload.type === 'token_count'`), deduplicated by monotonic `total_tokens`.
- * Normalizes OpenAI `input_tokens` (which includes `cached_input_tokens`) into disjoint `uncached + cached`.
  */
 export function parseCodexJsonl(
   content: string,
@@ -288,7 +281,6 @@ export function parseCodexJsonl(
     }
 
     if (type === 'response_item') {
-      // Tool output returning to the model marks the exact start of the next LLM inference call
       if (
         subType === 'function_call_output' ||
         subType === 'custom_tool_call_output' ||
@@ -320,9 +312,9 @@ export function parseCodexJsonl(
       const cacheWrite = toSafeInt(usage.cache_write_input_tokens)
       const outputTokens = toSafeInt(usage.output_tokens)
       const reasoningTokens = toSafeInt(usage.reasoning_output_tokens)
+      const activeTokens = uncachedInput + cacheWrite + outputTokens
       const totalTokens =
-        uncachedInput + cachedInput + cacheWrite + outputTokens ||
-        toSafeInt(usage.total_tokens)
+        activeTokens + cachedInput || toSafeInt(usage.total_tokens)
 
       if (totalTokens <= 0) continue
 
@@ -346,16 +338,9 @@ export function parseCodexJsonl(
         cacheWriteTokens: cacheWrite,
         outputTokens,
         reasoningTokens,
-        totalTokens,
-        costUsd: estimatePublicModelCostUsd(
-          model,
-          uncachedInput,
-          cachedInput,
-          cacheWrite,
-          outputTokens
-        )
+        activeTokens,
+        totalTokens
       })
-      // Reset until next tool output or turn_context arrives
       inferenceStartMs = ts
       continue
     }
@@ -382,7 +367,8 @@ export function parseCodexJsonl(
       const rawOutput = toSafeInt(u.output_tokens)
       const reasoningTokens = toSafeInt(u.reasoning_output_tokens)
       const outputTokens = includesReasoning ? rawOutput : rawOutput + reasoningTokens
-      const totalTokens = uncachedInput + cachedInput + cacheWrite + outputTokens
+      const activeTokens = uncachedInput + cacheWrite + outputTokens
+      const totalTokens = activeTokens + cachedInput
       if (totalTokens <= 0) continue
 
       const durationMs =
@@ -405,14 +391,8 @@ export function parseCodexJsonl(
         cacheWriteTokens: cacheWrite,
         outputTokens,
         reasoningTokens,
-        totalTokens,
-        costUsd: estimatePublicModelCostUsd(
-          currentModel,
-          uncachedInput,
-          cachedInput,
-          cacheWrite,
-          outputTokens
-        )
+        activeTokens,
+        totalTokens
       })
       inferenceStartMs = ts
     }
@@ -423,8 +403,9 @@ export function parseCodexJsonl(
 
 /**
  * 3. Antigravity Transcript JSONL (`transcript.jsonl`)
- * `PLANNER_RESPONSE.created_at` marks when planner generation began; when followed by a `GENERIC`
- * tool step (or `completed_at`), `nextStep.created_at - planner.created_at` gives exact generation duration.
+ * Correctly accounts for streaming parallel tool calls: when a `PLANNER_RESPONSE` emits multiple
+ * tool calls (e.g. `update_steps` followed by 6 `write_file`s), `steps[i + 1]` starts early mid-stream
+ * while `steps[i + toolCount]` marks when the final tool call finished streaming.
  */
 export function parseAntigravityTranscriptJsonl(
   content: string,
@@ -443,6 +424,8 @@ export function parseAntigravityTranscriptJsonl(
     inputTokens: number
     cachedInputTokens: number
     outputTokens: number
+    toolCount: number
+    hasSlowToolBeforeLast: boolean
   }
 
   const steps: ParsedStep[] = []
@@ -455,6 +438,18 @@ export function parseAntigravityTranscriptJsonl(
     } catch {
       continue
     }
+
+    const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : []
+    let hasSlowToolBeforeLast = false
+    for (let t = 0; t < toolCalls.length - 1; t++) {
+      const tc = asObj(toolCalls[t])
+      const name = typeof tc?.name === 'string' ? tc.name : ''
+      if (SLOW_BATCH_TOOLS.has(name)) {
+        hasSlowToolBeforeLast = true
+        break
+      }
+    }
+
     steps.push({
       stepIndex: typeof obj.step_index === 'number' ? obj.step_index : i,
       type: typeof obj.type === 'string' ? obj.type : '',
@@ -463,7 +458,9 @@ export function parseAntigravityTranscriptJsonl(
       model: typeof obj.model === 'string' && obj.model ? obj.model : 'gemini',
       inputTokens: toSafeInt(obj.input_tokens),
       cachedInputTokens: toSafeInt(obj.cache_read_tokens),
-      outputTokens: toSafeInt(obj.output_tokens)
+      outputTokens: toSafeInt(obj.output_tokens),
+      toolCount: toolCalls.length,
+      hasSlowToolBeforeLast
     })
   }
 
@@ -471,26 +468,43 @@ export function parseAntigravityTranscriptJsonl(
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i]!
     if (s.type !== 'PLANNER_RESPONSE') continue
-    const totalTokens = s.inputTokens + s.cachedInputTokens + s.outputTokens
+    const activeTokens = s.inputTokens + s.outputTokens
+    const totalTokens = activeTokens + s.cachedInputTokens
     if (totalTokens <= 0 || s.createdMs === null) continue
 
     let durationMs: number | null =
       s.completedMs !== null ? boundedDuration(s.completedMs - s.createdMs) : null
     let endTimestampMs = s.completedMs ?? s.createdMs
 
-    if (durationMs === null && i + 1 < steps.length) {
-      const next = steps[i + 1]!
-      // Only use next step timestamp when it is an immediate non-user step (tool call / system step),
-      // never a subsequent USER_INPUT after human idle time.
-      // Note: Antigravity ISO timestamps often omit milliseconds (1s resolution), so 1-second boundary
-      // diffs have ±1s quantization error; require >= 2s when timestamps are second-quantized.
-      if (next.type !== 'USER_INPUT' && next.createdMs !== null && next.createdMs >= s.createdMs) {
-        const delta = next.createdMs - s.createdMs
-        const isSecondQuantized = s.createdMs % 1000 === 0 && next.createdMs % 1000 === 0
+    if (durationMs === null) {
+      let targetStep: ParsedStep | null = null
+      if (s.toolCount <= 1) {
+        // 1 tool (or legacy fixture without tool_calls array): only valid if immediately followed by GENERIC
+        const next = steps[i + 1]
+        if (next && next.type === 'GENERIC' && (s.toolCount === 1 || s.outputTokens <= 4000)) {
+          targetStep = next
+        }
+      } else if (!s.hasSlowToolBeforeLast && i + s.toolCount < steps.length) {
+        // Fast parallel file/step batch: last GENERIC step in the batch marks completion of the LLM stream
+        let allGeneric = true
+        for (let k = 1; k <= s.toolCount; k++) {
+          if (steps[i + k]?.type !== 'GENERIC') {
+            allGeneric = false
+            break
+          }
+        }
+        if (allGeneric) {
+          targetStep = steps[i + s.toolCount] ?? null
+        }
+      }
+
+      if (targetStep && targetStep.createdMs !== null && targetStep.createdMs >= s.createdMs) {
+        const delta = targetStep.createdMs - s.createdMs
+        const isSecondQuantized = s.createdMs % 1000 === 0 && targetStep.createdMs % 1000 === 0
         if (!isSecondQuantized || delta >= 2000) {
           durationMs = boundedDuration(delta)
           if (durationMs !== null) {
-            endTimestampMs = next.createdMs
+            endTimestampMs = targetStep.createdMs
           }
         }
       }
@@ -513,14 +527,8 @@ export function parseAntigravityTranscriptJsonl(
       cacheWriteTokens: 0,
       outputTokens: s.outputTokens,
       reasoningTokens: 0,
-      totalTokens,
-      costUsd: estimatePublicModelCostUsd(
-        s.model,
-        s.inputTokens,
-        s.cachedInputTokens,
-        0,
-        s.outputTokens
-      )
+      activeTokens,
+      totalTokens
     })
   }
   return out
@@ -569,7 +577,8 @@ export function parseGeminiCliChatJson(
       totalField > 0 && uncached + cached + rawOut + reasoning === totalField
         ? rawOut + reasoning
         : Math.max(rawOut, reasoning)
-    const totalTokens = uncached + cached + outputTokens
+    const activeTokens = uncached + outputTokens
+    const totalTokens = activeTokens + cached
     if (totalTokens <= 0) continue
 
     const model =
@@ -594,8 +603,8 @@ export function parseGeminiCliChatJson(
       cacheWriteTokens: 0,
       outputTokens,
       reasoningTokens: reasoning,
-      totalTokens,
-      costUsd: estimatePublicModelCostUsd(model, uncached, cached, 0, outputTokens)
+      activeTokens,
+      totalTokens
     })
   }
   return out
@@ -611,8 +620,6 @@ export type OpenCodeMessageRow = {
 
 /**
  * 5. OpenCode SQLite `session_message` rows & legacy `storage/message/**\/*.json`.
- * OpenCode records exact `time.created`, `time.firstToken`, and `time.completed`,
- * enabling both pure streaming decode `tok/s` and TTFT measurement!
  */
 export function parseOpenCodeMessageRow(
   row: OpenCodeMessageRow,
@@ -636,9 +643,9 @@ export function parseOpenCodeMessageRow(
   const cacheObj = asObj(tokens.cache)
   const cachedInputTokens = toSafeInt(cacheObj?.read)
   const cacheWriteTokens = toSafeInt(cacheObj?.write)
-  // In OpenCode (AI SDK), output and reasoning are disjoint counts
   const outputTokens = rawOutput + reasoningTokens
-  const totalTokens = inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens
+  const activeTokens = inputTokens + cacheWriteTokens + outputTokens
+  const totalTokens = activeTokens + cachedInputTokens
   if (totalTokens <= 0) return null
 
   const modelField = data.model ?? data.modelID
@@ -676,11 +683,6 @@ export function parseOpenCodeMessageRow(
       ? boundedDuration(firstTokenMs - createdMs)
       : null
 
-  const explicitCost =
-    typeof data.cost === 'number' && Number.isFinite(data.cost) && data.cost > 0
-      ? data.cost
-      : null
-
   return {
     id: `opencode:${row.session_id}:${row.id}`,
     agent: 'opencode',
@@ -698,16 +700,8 @@ export function parseOpenCodeMessageRow(
     cacheWriteTokens,
     outputTokens,
     reasoningTokens,
-    totalTokens,
-    costUsd:
-      explicitCost ??
-      estimatePublicModelCostUsd(
-        model,
-        inputTokens,
-        cachedInputTokens,
-        cacheWriteTokens,
-        outputTokens
-      )
+    activeTokens,
+    totalTokens
   }
 }
 
@@ -758,18 +752,13 @@ export function parsePiSessionJsonl(
     const cacheWriteTokens = toSafeInt(usage.cacheWrite ?? usage.cache_creation_input_tokens)
     const outputTokens = toSafeInt(usage.output ?? usage.output_tokens)
     const reasoningTokens = toSafeInt(usage.reasoning ?? usage.thinking_tokens)
+    const activeTokens = inputTokens + cacheWriteTokens + outputTokens
     const totalTokens =
-      inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens ||
-      toSafeInt(usage.totalTokens)
+      activeTokens + cachedInputTokens || toSafeInt(usage.totalTokens)
     if (totalTokens <= 0) continue
 
     const model =
       (typeof msg?.model === 'string' && msg.model) || 'pi-model'
-    const costObj = asObj(usage.cost)
-    const explicitCost =
-      typeof costObj?.total === 'number' && Number.isFinite(costObj.total)
-        ? costObj.total
-        : null
     const durationMs =
       lastTurnTriggerMs !== null ? boundedDuration(ts - lastTurnTriggerMs) : null
 
@@ -790,16 +779,8 @@ export function parsePiSessionJsonl(
       cacheWriteTokens,
       outputTokens,
       reasoningTokens,
-      totalTokens,
-      costUsd:
-        explicitCost ??
-        estimatePublicModelCostUsd(
-          model,
-          inputTokens,
-          cachedInputTokens,
-          cacheWriteTokens,
-          outputTokens
-        )
+      activeTokens,
+      totalTokens
     })
   }
   return out
@@ -807,7 +788,6 @@ export function parsePiSessionJsonl(
 
 /**
  * 7. Cline / Roo Code / Kilo Code task `ui_messages.json`
- * Reads only numeric `api_req_started` token counters (`tokensIn`, `tokensOut`, `cacheReads`, `cacheWrites`).
  */
 export function parseClineUiMessagesJson(
   content: string,
@@ -841,7 +821,8 @@ export function parseClineUiMessagesJson(
     const outputTokens = toSafeInt(meta.tokensOut)
     const cachedInputTokens = toSafeInt(meta.cacheReads)
     const cacheWriteTokens = toSafeInt(meta.cacheWrites)
-    const totalTokens = inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens
+    const activeTokens = inputTokens + cacheWriteTokens + outputTokens
+    const totalTokens = activeTokens + cachedInputTokens
     if (totalTokens <= 0) continue
 
     let endTs = startTs
@@ -859,8 +840,6 @@ export function parseClineUiMessagesJson(
       (typeof meta.model === 'string' && meta.model) ||
       (typeof meta.apiProtocol === 'string' && meta.apiProtocol) ||
       agentId
-    const explicitCost =
-      typeof meta.cost === 'number' && Number.isFinite(meta.cost) ? meta.cost : null
 
     out.push({
       id: `${agentId}:${sessionHint}:${i}:${startTs}`,
@@ -879,16 +858,8 @@ export function parseClineUiMessagesJson(
       cacheWriteTokens,
       outputTokens,
       reasoningTokens: 0,
-      totalTokens,
-      costUsd:
-        explicitCost ??
-        estimatePublicModelCostUsd(
-          model,
-          inputTokens,
-          cachedInputTokens,
-          cacheWriteTokens,
-          outputTokens
-        )
+      activeTokens,
+      totalTokens
     })
   }
   return out
@@ -932,12 +903,15 @@ export function parseOtelOrGenericJsonl(
         attrs.completion_tokens
     )
     const cachedInputTokens = toSafeInt(
-      attrs['gen_ai.usage.cache_read_input_tokens'] ?? attrs.cached_input_tokens ?? attrs.cache_read_tokens
+      attrs['gen_ai.usage.cache_read_input_tokens'] ??
+        attrs.cached_input_tokens ??
+        attrs.cache_read_tokens
     )
     const cacheWriteTokens = toSafeInt(
       attrs['gen_ai.usage.cache_creation_input_tokens'] ?? attrs.cache_write_tokens
     )
-    const totalTokens = inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens
+    const activeTokens = inputTokens + cacheWriteTokens + outputTokens
+    const totalTokens = activeTokens + cachedInputTokens
     if (totalTokens <= 0) continue
 
     const agent =
@@ -976,14 +950,8 @@ export function parseOtelOrGenericJsonl(
       cacheWriteTokens,
       outputTokens,
       reasoningTokens: 0,
-      totalTokens,
-      costUsd: estimatePublicModelCostUsd(
-        model,
-        inputTokens,
-        cachedInputTokens,
-        cacheWriteTokens,
-        outputTokens
-      )
+      activeTokens,
+      totalTokens
     })
   }
   return out

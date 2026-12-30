@@ -1,6 +1,6 @@
-// Out-of-process trusted-worker for Token Pulse.
-// Coordinates incremental multi-agent scanning, live tok/s window tracking, status bar updates,
-// and typed requests/events for both the sidebar components panel and widescreen dashboard editor.
+// Out-of-process trusted-worker for Token Pulse v2.
+// Coordinates incremental multi-agent scanning, live tok/s window tracking,
+// restrained Orca-native status bar updates, and typed RPC handlers for the HTML/SVG panel.
 
 import type { Activate, Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
@@ -89,7 +89,6 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null
     let currentIntervalSec = DEFAULT_PULSE_SETTINGS.refreshIntervalSeconds
 
-    // Track live running session token growth across ticks for real-time Orca delta tok/s
     const prevOrcaSessionTokens = new Map<string, { tokens: number; atMs: number }>()
     const liveDeltaSamples: LiveTokenDeltaSample[] = []
 
@@ -149,7 +148,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
             focusedWorkspace = ctx.displayName || ctx.branch || null
           }
         } catch {
-          // ignore when no workspace is focused
+          // ignore
         }
       }
 
@@ -171,7 +170,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
             }
           }
         } catch {
-          // ignore when no workspace is active
+          // ignore
         }
       }
 
@@ -201,7 +200,6 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
             }
             prevOrcaSessionTokens.set(s.sessionId, { tokens: s.totalTokens, atMs: nowMs })
           }
-          // Prune old live delta samples beyond 90s
           while (
             liveDeltaSamples.length > 0 &&
             liveDeltaSamples[0]!.timestampMs < nowMs - 90_000
@@ -231,9 +229,12 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
     ): Promise<void> {
       if (!orca.host.has('statusBar.update')) return
       try {
-        await orca.host.call('statusBar.update', buildStatusBarPayload(snapshot, config.statusBarMode))
+        await orca.host.call(
+          'statusBar.update',
+          buildStatusBarPayload(snapshot, config.statusBarMode)
+        )
       } catch {
-        // desktop status bar may be unavailable in headless checks
+        // ignore in headless mode
       }
     }
 
@@ -248,11 +249,13 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       ;(pollTimer as unknown as { unref?: () => void }).unref?.()
     }
 
-    async function computeAndPublish(options: {
-      range?: TimeRangeKey
-      forceRescan?: boolean
-      broadcast?: boolean
-    } = {}): Promise<PulseSnapshot> {
+    async function computeAndPublish(
+      options: {
+        range?: TimeRangeKey
+        forceRescan?: boolean
+        broadcast?: boolean
+      } = {}
+    ): Promise<PulseSnapshot> {
       const config = await readConfig()
       ensurePollTimer(config.refreshIntervalSeconds)
 
@@ -287,7 +290,6 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         orcaLiveAgents: orcaLive.orcaLiveAgents,
         liveDeltaSamples,
         sources: scanRes.sources,
-        credentialFilesBlocked: scanRes.credentialFilesBlocked,
         range: targetRange,
         nowMs,
         peakResetAtMs,
@@ -311,7 +313,6 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       ;(debounceTimer as unknown as { unref?: () => void }).unref?.()
     }
 
-    // Panel & Custom Editor RPC handlers
     disposables.push(
       orca.panels.handle('pulse.getSnapshot', async (input) => {
         return computeAndPublish({
@@ -356,34 +357,12 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
     )
 
     disposables.push(
-      orca.panels.handle('pulse.exportDashboardJson', async ({ range }) => {
-        const snap =
-          lastSnapshot && lastSnapshot.range === range
-            ? lastSnapshot
-            : await computeAndPublish({ range })
-        const doc = {
-          schemaVersion: 1,
-          title: 'Token Pulse 全机 AI Agent 算力遥测看板',
-          defaultRange: range,
-          activeTab: 'overview',
-          autoSync: true,
-          exportedAt: new Date(snap.generatedAtMs).toISOString(),
-          snapshot: snap
-        }
-        return {
-          filename: `telemetry.token-pulse.json`,
-          json: JSON.stringify(doc, null, 2)
-        }
-      })
-    )
-
-    // Commands
-    disposables.push(
       orca.commands.register('token-pulse.showSummary', async () => {
         const snap = await computeAndPublish({ broadcast: true })
         orca.panels.post('pulse.command', { commandId: 'token-pulse.showSummary' })
         const tp = snap.throughput
-        return `Token Pulse 实时脉搏：实时 ${formatTokPerSec(tp.liveOutputTokPerSec)} · 均值 ${formatTokPerSec(tp.avgOutputTokPerSec)} · 峰值 ${formatTokPerSec(tp.peakOutputTokPerSec)} ｜ 今日 ${formatCompactTokens(snap.todayTotals.totalTokens)} Tokens · ${formatRangeLabel(snap.range)} ${formatCompactTokens(snap.totals.totalTokens)} Tokens（${snap.agents.length} 个 Agent）`
+        const rate = tp.liveOutputTokPerSec > 0 ? tp.liveOutputTokPerSec : tp.avgOutputTokPerSec
+        return `${formatTokPerSec(rate)}（均值 ${snap.throughput.avgOutputTokPerSec.toFixed(1)} · P95 ${snap.throughput.p95OutputTokPerSec.toFixed(1)}）｜ 今日实际 ${formatCompactTokens(snap.todayTotals.activeTokens)} · ${formatRangeLabel(snap.range)}实际 ${formatCompactTokens(snap.totals.activeTokens)}（缓存复用 ${formatCompactTokens(snap.totals.cachedInputTokens)}）`
       })
     )
 
@@ -391,7 +370,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       orca.commands.register('token-pulse.refresh', async () => {
         const snap = await computeAndPublish({ forceRescan: true, broadcast: true })
         orca.panels.post('pulse.command', { commandId: 'token-pulse.refresh' })
-        return `Token Pulse 已重新扫描全机日志（耗时 ${snap.scanDurationMs}ms）：${formatRangeLabel(snap.range)}共 ${formatCompactTokens(snap.totals.totalTokens)} Tokens，均值 ${formatTokPerSec(snap.throughput.avgOutputTokPerSec)}。`
+        return `已刷新全机 Agent 用量（${snap.scanDurationMs}ms）：${formatRangeLabel(snap.range)}实际消耗 ${formatCompactTokens(snap.totals.activeTokens)}，均值 ${snap.throughput.avgOutputTokPerSec.toFixed(1)} tok/s。`
       })
     )
 
@@ -402,11 +381,10 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
           await orca.storage.set(STORAGE_PEAK_RESET_KEY, ts)
         }
         await computeAndPublish({ broadcast: true })
-        return '已重置峰值 tok/s 统计窗口，后续新回合将重新记录最高生成速率。'
+        return '已重置峰值 tok/s 窗口。'
       })
     )
 
-    // Event subscriptions
     if (hasCap('agent:read')) {
       disposables.push(
         orca.events.on('agent.status.changed', () => {
@@ -431,7 +409,6 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       )
     }
 
-    // Kick off initial background status-bar hydration without blocking activation
     if (!deps.disableBackgroundTimer) {
       void computeAndPublish({ broadcast: false })
     }
