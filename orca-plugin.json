@@ -1,0 +1,212 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "token-pulse",
+  "name": "Token Pulse",
+  "version": "1.0.0",
+  "description": "实时监测全机 AI Agent 生成速率（tok/s）与 Token 消耗脉搏：零越权、零抓包、零对话内容留存，合规聚合 Claude Code、Codex、Gemini/Antigravity、OpenCode、Pi、Cline/Roo、WSL 及 Orca 会话遥测。",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Token Pulse — Orca 全机 AI Agent tok/s 生成速率与 Token 消耗合规遥测插件"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-panel.png",
+      "alt": "Orca 右侧栏 Token Pulse 脉搏总览面板、底部状态栏实时 tok/s 指示器与数据源合规审计开关",
+      "caption": "右侧栏脉搏面板 · 底部状态栏实时 tok/s 跳动与独立合规授权开关"
+    },
+    {
+      "path": "assets/screenshot-dashboard.png",
+      "alt": "宽屏自定义编辑器中的 Token Pulse 算力遥测看板，包含 tok/s 脉搏曲线、Token 缓存结构拆解与多 Agent 占比对比",
+      "caption": "宽屏遥测看板（.token-pulse.json）· 实时 tok/s 曲线与全机多 Agent 吞吐对比"
+    }
+  ],
+  "author": {
+    "name": "kumopixel-studio",
+    "url": "https://github.com/kumopixel-studio"
+  },
+  "repository": "https://github.com/kumopixel-studio/orca-token-pulse",
+  "homepage": "https://github.com/kumopixel-studio/orca-token-pulse#readme",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "token-pulse",
+        "title": "Token Pulse",
+        "icon": {
+          "path": "M3 12h4l2.5-7 5 14 2.5-7H21",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "token-pulse-meter",
+        "text": "0.0 tok/s",
+        "icon": "zap",
+        "tone": "neutral",
+        "tooltip": "Token Pulse：全机 AI Agent 实时 tok/s 与 Token 消耗遥测",
+        "command": "token-pulse.showSummary"
+      }
+    ],
+    "commands": [
+      {
+        "id": "token-pulse.showSummary",
+        "title": "Token Pulse：查看实时 tok/s 与全机用量摘要",
+        "when": "global"
+      },
+      {
+        "id": "token-pulse.refresh",
+        "title": "Token Pulse：立即扫描刷新全机 Agent 用量",
+        "when": "global"
+      },
+      {
+        "id": "token-pulse.resetPeak",
+        "title": "Token Pulse：重置峰值 tok/s 统计窗口",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "token-pulse.refresh",
+        "key": "Mod+Shift+U",
+        "when": "global"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "token-pulse-dashboard",
+        "title": "Token Pulse 算力遥测看板",
+        "icon": "assets/icon.png",
+        "extensions": [".token-pulse.json"],
+        "entry": "editor/dashboard.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "token-pulse-dashboard",
+        "title": "新建 Token Pulse 算力遥测看板",
+        "icon": "assets/icon.png",
+        "extension": ".token-pulse.json",
+        "template": "templates/default.token-pulse.json"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" }
+    ],
+    "settings": [
+      {
+        "key": "defaultRange",
+        "title": "默认统计时间窗口",
+        "description": "打开 Token Pulse 面板时默认选中的时间跨度。",
+        "type": "string",
+        "default": "7d",
+        "enum": ["today", "7d", "30d", "all"],
+        "enumLabels": ["今日 (Today)", "近 7 天 (7 Days)", "近 30 天 (30 Days)", "全部历史 (All Time)"]
+      },
+      {
+        "key": "refreshIntervalSeconds",
+        "title": "增量刷新间隔（秒）",
+        "description": "后台增量检查本地 Agent 日志更新时间与计算实时 tok/s 的轮询间隔（3–120 秒）。",
+        "type": "integer",
+        "default": 5,
+        "minimum": 3,
+        "maximum": 120
+      },
+      {
+        "key": "statusBarMode",
+        "title": "底部状态栏展示内容",
+        "description": "控制 Orca 底部状态栏 Token Pulse 指示器的信息组合。",
+        "type": "string",
+        "default": "both",
+        "enum": ["both", "tokPerSec", "todayTokens"],
+        "enumLabels": ["实时 tok/s + 今日 Token", "仅显示 tok/s", "仅显示今日 Token"]
+      },
+      {
+        "key": "enableClaudeCode",
+        "title": "统计 Claude Code 本地会话",
+        "description": "只读解析 ~/.claude/projects/**/*.jsonl 中的 token usage 与回合耗时元数据。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableCodex",
+        "title": "统计 OpenAI Codex 本地会话",
+        "description": "只读解析 ~/.codex/sessions 与 archived_sessions JSONL 中的 token_usage_record / token_count 元数据。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableGeminiAntigravity",
+        "title": "统计 Gemini CLI 与 Antigravity 会话",
+        "description": "只读解析本地 Antigravity transcript.jsonl（含子 Agent）及 Gemini CLI 会话统计字段。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableOpenCode",
+        "title": "统计 OpenCode 本地会话",
+        "description": "只读查询本地 opencode.db 的 session_message 表（含 TTFT 与纯流式解码 tok/s），不读取账号或密钥表。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enablePi",
+        "title": "统计 Pi / Oh-My-Pi 本地会话",
+        "description": "只读解析 ~/.pi/agent/sessions/**/*.jsonl 中的 assistant usage 元数据。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableVsCodeAgents",
+        "title": "统计 VS Code / Cursor / Windsurf 插件 Agent（Cline / Roo / Kilo）",
+        "description": "只读解析本地 tasks/*/ui_messages.json 中的 token 计数，严格跳过 state.vscdb。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableWslScan",
+        "title": "跨系统扫描 WSL 虚拟机内的 Agent",
+        "description": "在 Windows 上自动以只读模式扫描运行中 WSL 发行版用户目录下的同类 Agent 日志。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableOrcaHistoryFallback",
+        "title": "启用 Orca 官方会话历史补充（去重）",
+        "description": "通过 Orca 官方 agent.listSessions 接口补充 Copilot、Grok、Kimi、Qwen 等其他 Agent 总 Token，并自动按会话 ID 去重。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "customOtelJsonlDir",
+        "title": "自定义 OpenTelemetry / JSONL 导出目录（可选）",
+        "description": "若您通过官方环境变量将 Agent 遥测导出至本地 JSONL 目录，可在此填写绝对路径。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如 C:\\Users\\me\\otel-agent-logs"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" },
+    { "kind": "history:read" }
+  ]
+}

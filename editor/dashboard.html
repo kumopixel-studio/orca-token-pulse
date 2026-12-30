@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Token Pulse 算力遥测看板</title>
+    <link rel="stylesheet" href="dashboard.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="pulse-dot" id="live-dot"></div>
+        <div>
+          <h1 id="doc-title">Token Pulse 算力遥测看板</h1>
+          <p class="subtitle" id="doc-subtitle">全机多 Agent 实时 tok/s 速率曲线与合规 Token 审计</p>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="segmented" id="range-group" role="tablist" aria-label="统计时间范围">
+          <button type="button" class="seg-btn" data-range="today">今日</button>
+          <button type="button" class="seg-btn active" data-range="7d">近 7 天</button>
+          <button type="button" class="seg-btn" data-range="30d">近 30 天</button>
+          <button type="button" class="seg-btn" data-range="all">全部</button>
+        </div>
+
+        <button type="button" class="btn btn-outline" id="save-snapshot-btn">写入快照至文件</button>
+        <button type="button" class="btn btn-primary" id="refresh-btn">立即扫描全机</button>
+      </div>
+    </header>
+
+    <nav class="view-tabs" id="view-tabs" role="tablist" aria-label="看板视图">
+      <button type="button" class="tab-item active" data-tab="overview">总览与 tok/s 脉搏曲线</button>
+      <button type="button" class="tab-item" data-tab="matrix">Agent 与模型吞吐矩阵</button>
+      <button type="button" class="tab-item" data-tab="daily">每日趋势与缓存结构</button>
+      <button type="button" class="tab-item" data-tab="compliance">合规与隐私边界审计</button>
+    </nav>
+
+    <div id="banner" class="banner hidden" role="status"></div>
+
+    <main id="main-content" class="content"></main>
+
+    <script src="dashboard.js"></script>
+  </body>
+</html>
