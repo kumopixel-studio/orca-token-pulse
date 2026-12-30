@@ -54,7 +54,7 @@ export type BuildSnapshotParams = {
 }
 
 const UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
-const MAX_PLAUSIBLE_OUTPUT_TOK_PER_SEC = 4000
+const MAX_PLAUSIBLE_OUTPUT_TOK_PER_SEC = 1000
 const LIVE_WINDOW_MS = 60_000
 const ACTIVE_RECENT_MS = 20_000
 

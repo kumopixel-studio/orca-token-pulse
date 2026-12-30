@@ -482,11 +482,16 @@ export function parseAntigravityTranscriptJsonl(
       const next = steps[i + 1]!
       // Only use next step timestamp when it is an immediate non-user step (tool call / system step),
       // never a subsequent USER_INPUT after human idle time.
+      // Note: Antigravity ISO timestamps often omit milliseconds (1s resolution), so 1-second boundary
+      // diffs have ±1s quantization error; require >= 2s when timestamps are second-quantized.
       if (next.type !== 'USER_INPUT' && next.createdMs !== null && next.createdMs >= s.createdMs) {
         const delta = next.createdMs - s.createdMs
-        durationMs = boundedDuration(delta)
-        if (durationMs !== null) {
-          endTimestampMs = next.createdMs
+        const isSecondQuantized = s.createdMs % 1000 === 0 && next.createdMs % 1000 === 0
+        if (!isSecondQuantized || delta >= 2000) {
+          durationMs = boundedDuration(delta)
+          if (durationMs !== null) {
+            endTimestampMs = next.createdMs
+          }
         }
       }
     }

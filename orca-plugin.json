@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "token-pulse",
   "name": "Token Pulse",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "实时监测全机 AI Agent 生成速率（tok/s）与 Token 消耗脉搏：零越权、零抓包、零对话内容留存，合规聚合 Claude Code、Codex、Gemini/Antigravity、OpenCode、Pi、Cline/Roo、WSL 及 Orca 会话遥测。",
   "license": "MIT",
   "icon": "assets/icon.png",

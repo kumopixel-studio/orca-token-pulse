@@ -49,17 +49,19 @@ export function formatRangeLabel(range: TimeRangeKey): string {
 export function buildAsciiSparkline(values: readonly number[]): string {
   if (values.length === 0) return '—'
   const glyphs = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
-  let max = 0
-  for (const v of values) {
-    if (v > max) max = v
-  }
-  if (max <= 0) return '▁'.repeat(Math.min(values.length, 24))
-  const slice = values.slice(-28)
+  const slice = values.slice(-28).map((v) => (Number.isFinite(v) && v > 0 ? v : 0))
+  const sorted = [...slice].sort((a, b) => a - b)
+  const p90 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))] ?? 0
+  const max = sorted[sorted.length - 1] ?? 0
+  // Use P90 * 1.25 ceiling when a single outlier spike would otherwise flatten normal turns
+  const scaleMax = p90 > 0 && max > p90 * 2.2 ? p90 * 1.25 : max
+  if (scaleMax <= 0) return '▁'.repeat(slice.length)
   return slice
     .map((v) => {
+      const clamped = Math.min(scaleMax, v)
       const idx = Math.min(
         glyphs.length - 1,
-        Math.max(0, Math.round((Math.max(0, v) / max) * (glyphs.length - 1)))
+        Math.max(0, Math.round((clamped / scaleMax) * (glyphs.length - 1)))
       )
       return glyphs[idx]
     })
