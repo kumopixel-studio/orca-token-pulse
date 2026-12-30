@@ -3,6 +3,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { formatCompactTokens } from './format'
 import { buildPulseSnapshot } from './scanner/aggregator'
 import { isCompliantPath, redactDisplayPath } from './scanner/compliance'
 import { DEFAULT_PULSE_SETTINGS, TokenPulseScanner } from './scanner/engine'
@@ -44,6 +45,12 @@ test('compliance guard blocks every credential, secret, cookie, and auth file', 
     redactDisplayPath('C:\\Users\\Alice\\.claude\\projects', 'C:\\Users\\Alice'),
     '~/.claude/projects'
   )
+
+  // Billions (B) threshold starts at 100M (1亿)
+  assert.equal(formatCompactTokens(56_400_000), '56.4M')
+  assert.equal(formatCompactTokens(100_000_000), '0.10B')
+  assert.equal(formatCompactTokens(188_000_000), '0.19B')
+  assert.equal(formatCompactTokens(1_870_000_000), '1.87B')
 })
 
 test('parseClaudeJsonl separates activeTokens from cachedInputTokens and deduplicates streaming chunks', () => {

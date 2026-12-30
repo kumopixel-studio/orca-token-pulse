@@ -4,7 +4,9 @@ import type { PulseSettingsConfig, PulseSnapshot, TimeRangeKey } from './protoco
 
 export function formatCompactTokens(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '0'
-  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`
+  // Switch to Billion (B) once reaching 100M (1亿 = 1e8), e.g. 1.33亿 -> 0.13B, 18.7亿 -> 1.87B
+  if (value >= 100_000_000_000) return `${(value / 1_000_000_000).toFixed(1)}B`
+  if (value >= 100_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`
   if (value >= 10_000_000) return `${(value / 1_000_000).toFixed(1)}M`
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`
   if (value >= 10_000) return `${(value / 1_000).toFixed(1)}K`
