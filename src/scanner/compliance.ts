@@ -166,21 +166,35 @@ export function extractProjectName(rawPathOrUri: string | null | undefined): str
     }
   }
 
-  const norm = cleaned.replace(/\\/g, '/').replace(/\/+$/, '')
+  // Decode DSH ~XXXX UTF-16 hex escapes in encoded folder names (e.g. ~8C03~7814 -> 调研)
+  if (cleaned.includes('~')) {
+    cleaned = cleaned.replace(/~([0-9a-fA-F]{4})/g, (_m, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16))
+    )
+  }
+
+  const norm = cleaned.replace(/\\/g, '/').replace(/^--+| --+$|--+$/g, '').replace(/\/+$/, '')
   const lower = norm.toLowerCase()
 
   for (const marker of IGNORED_SCRATCH_MARKERS) {
     if (lower.includes(marker)) return null
   }
 
-  // Encoded Claude/Pi folder names, e.g. "C--Users-Name--t3-worktrees-ev-design-t3-6449fcd9-..."
+  // Encoded DSH / Claude Orca bot folder names: "C-Users-Name-.orca-bots-pull-request-review"
+  const encodedBotMatch = /[._-]orca-bots-([a-z0-9._-]+)/i.exec(norm)
+  if (!norm.includes('/') && encodedBotMatch && encodedBotMatch[1]) {
+    return `Bot · ${encodedBotMatch[1]}`
+  }
+
+  // Encoded Claude/Pi/DSH folder names, e.g. "C--Users-Name--t3-worktrees-ev-design-t3-6449fcd9-..."
   const t3EncodedMatch = /t3-worktrees-([a-z0-9._-]+?)-t3-[0-9a-f]{6,}/i.exec(norm)
   if (t3EncodedMatch && t3EncodedMatch[1]) {
     return t3EncodedMatch[1]
   }
-  const encodedWorkspaceMatch = /-(?:workspace|workspaces|repos|projects)-([a-z0-9._-]+)/i.exec(norm)
+  const encodedWorkspaceMatch = /-(?:workspace|workspaces|repos|projects)-([^/\\]+)$/i.exec(norm)
   if (!norm.includes('/') && encodedWorkspaceMatch && encodedWorkspaceMatch[1]) {
-    return encodedWorkspaceMatch[1]
+    const candidate = encodedWorkspaceMatch[1].replace(/^-+|-+$/g, '')
+    if (candidate) return candidate
   }
 
   // Orca worktrees: /.t3/worktrees/<project>-t3-<hash>

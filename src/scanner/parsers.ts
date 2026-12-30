@@ -1029,3 +1029,124 @@ export function parseOtelOrGenericJsonl(
   }
   return out
 }
+
+/**
+ * 9. DSH Agent / DeepSeek Harness (`~/.dsh/sessions/**\/session.v*.jsonl(.zstd)`)
+ */
+export function parseDshSessionJsonl(
+  content: string,
+  sessionHint: string,
+  environment: ExecutionEnvironment = 'local',
+  folderHint?: string | null
+): UsageTurnRecord[] {
+  if (!content) return []
+  const lines = content.split('\n')
+  const out: UsageTurnRecord[] = []
+
+  let sessionId = sessionHint
+  let currentProject: string | null = extractProjectName(folderHint)
+  let isSubagent = false
+  let currentModel = 'deepseek'
+  let stepStartMs: number | null = null
+  const seenSeqs = new Set<string>()
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]?.trim()
+    if (!raw || raw[0] !== '{') continue
+    let obj: Record<string, unknown>
+    try {
+      obj = JSON.parse(raw) as Record<string, unknown>
+    } catch {
+      continue
+    }
+
+    const type = typeof obj.type === 'string' ? obj.type : ''
+    if (type === 'session') {
+      if (typeof obj.id === 'string' && obj.id) sessionId = obj.id
+      if (typeof obj.cwd === 'string' && obj.cwd) {
+        const p = extractProjectName(obj.cwd)
+        if (p) currentProject = p
+      }
+      if (typeof obj.delegationDepth === 'number' && obj.delegationDepth > 0) {
+        isSubagent = true
+      }
+      continue
+    }
+
+    const data = asObj(obj.data)
+    if (type === 'model/selection' && data) {
+      if (typeof data.model === 'string' && data.model) {
+        currentModel = data.model
+      } else if (typeof data.modelId === 'string' && data.modelId) {
+        currentModel = data.modelId
+      }
+      continue
+    }
+
+    const ts = toTimestampMs(obj.time ?? obj.timestamp ?? obj.createdAt)
+    if (type === 'step/start' || type === 'turn/start') {
+      if (ts !== null) stepStartMs = ts
+      continue
+    }
+
+    if (type !== 'assistant/message' || ts === null) continue
+    const usage = asObj(data?.usage) ?? asObj(obj.usage)
+    if (!usage) continue
+
+    const seqKey =
+      obj.seq !== undefined
+        ? String(obj.seq)
+        : `${String(data?.turn ?? '')}:${String(data?.step ?? i)}`
+    if (seenSeqs.has(seqKey)) continue
+    seenSeqs.add(seqKey)
+
+    const inputTokens = toSafeInt(usage.inputTokens ?? usage.input_tokens)
+    const cachedInputTokens = toSafeInt(usage.cacheReadTokens ?? usage.cache_read_input_tokens)
+    const cacheWriteTokens = toSafeInt(
+      usage.cacheWriteTokens ?? usage.cache_creation_input_tokens
+    )
+    const outputTokens = toSafeInt(usage.outputTokens ?? usage.output_tokens)
+    const reasoningTokens = toSafeInt(
+      usage.reasoningTokens ?? usage.thinkingTokens ?? usage.reasoning_tokens
+    )
+    const activeTokens = inputTokens + cacheWriteTokens + outputTokens
+    const totalTokens =
+      activeTokens + cachedInputTokens || toSafeInt(usage.totalTokens ?? usage.total_tokens)
+    if (totalTokens <= 0) continue
+
+    const msgObj = asObj(data?.message)
+    const model =
+      (typeof msgObj?.model === 'string' && msgObj.model) ||
+      (typeof data?.model === 'string' && data.model) ||
+      currentModel
+
+    const durationMs =
+      stepStartMs !== null && ts >= stepStartMs ? boundedDuration(ts - stepStartMs) : null
+    stepStartMs = null
+
+    out.push({
+      id: `dsh:${sessionId}:${seqKey}`,
+      agent: 'dsh',
+      agentLabel: formatAgentLabel('dsh'),
+      source: sourceFor(environment, 'jsonl'),
+      environment,
+      sessionId,
+      project: currentProject,
+      isSubagent,
+      model,
+      timestampMs: ts,
+      durationMs,
+      decodeDurationMs: null,
+      ttftMs: null,
+      inputTokens,
+      cachedInputTokens,
+      cacheWriteTokens,
+      outputTokens,
+      reasoningTokens,
+      activeTokens,
+      totalTokens
+    })
+  }
+
+  return out
+}

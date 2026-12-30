@@ -10,6 +10,7 @@ import {
   formatTokPerSec
 } from './format'
 import type {
+  ExecutionEnvironment,
   PulseSettingsConfig,
   PulseSnapshot,
   SourceAuditItem,
@@ -21,6 +22,7 @@ import {
   formatSnapshotCsv,
   type OrcaHistorySessionInput
 } from './scanner/aggregator'
+import { formatAgentLabel } from './scanner/compliance'
 import {
   DEFAULT_PULSE_SETTINGS,
   TokenPulseScanner,
@@ -29,8 +31,36 @@ import {
 
 export const STORAGE_PEAK_RESET_KEY = 'pulse.peakResetAtMs'
 export const STORAGE_MOCK_SNAPSHOT_KEY = 'pulse.mockSnapshot'
+export const STORAGE_HISTORY_LEDGER_KEY = 'pulse.historyLedger.v1'
 
 const SCAN_CACHE_TTL_MS = 25_000
+const MAX_LEDGER_SESSIONS = 25_000
+const UUID_EXTRACT_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+
+type ArchivedSessionLedgerEntry = {
+  agent: string
+  environment: ExecutionEnvironment
+  sessionId: string
+  project: string | null
+  isSubagent: boolean
+  model: string
+  timestampMs: number
+  turnCount: number
+  timedDurationMs: number
+  inputTokens: number
+  cachedInputTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  activeTokens: number
+  totalTokens: number
+  maxContextTokens: number
+}
+
+type StoredHistoryLedger = {
+  version: 1
+  entries: Record<string, ArchivedSessionLedgerEntry>
+}
 
 export type WorkerDeps = {
   scannerOverrides?: ScannerRootOverrides
@@ -119,6 +149,36 @@ function computeDataFingerprint(
   return `${records.length}:${sumAct}:${latestTs}:${orcaSessions.length}:${sumOrca}`
 }
 
+function isAgentEnabledInConfig(
+  agent: string,
+  environment: ExecutionEnvironment,
+  config: PulseSettingsConfig
+): boolean {
+  if (environment === 'wsl' && !config.enableWslScan) return false
+  switch (agent) {
+    case 'claude':
+      return config.enableClaudeCode
+    case 'codex':
+      return config.enableCodex
+    case 'antigravity':
+    case 'gemini':
+    case 'qwen-code':
+      return config.enableGeminiAntigravity
+    case 'opencode':
+      return config.enableOpenCode
+    case 'pi':
+    case 'omp':
+    case 'dsh':
+      return config.enablePi
+    case 'cline':
+    case 'roo-code':
+    case 'kilo-code':
+      return config.enableVsCodeAgents
+    default:
+      return config.enableOrcaHistoryFallback || Boolean(config.customOtelJsonlDir.trim())
+  }
+}
+
 export function createActivate(deps: WorkerDeps = {}): Activate {
   return function activate(orca: OrcaWorkerApi): void {
     activeStopHook?.()
@@ -129,6 +189,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
 
     let activePanelRange: TimeRangeKey | null = null
     let cachedDataset: CachedRawDataset | null = null
+    let memoryLedger: Map<string, ArchivedSessionLedgerEntry> | null = null
     let lastBroadcastFingerprint = ''
     let pollTimer: ReturnType<typeof setInterval> | null = null
     let currentIntervalSec = DEFAULT_PULSE_SETTINGS.refreshIntervalSeconds
@@ -193,6 +254,187 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       }
     }
 
+    async function loadHistoryLedger(): Promise<Map<string, ArchivedSessionLedgerEntry>> {
+      if (memoryLedger !== null) return memoryLedger
+      memoryLedger = new Map()
+      if (!hasCap('storage:own')) return memoryLedger
+      try {
+        const raw = await orca.storage.get(STORAGE_HISTORY_LEDGER_KEY)
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          !Array.isArray(raw) &&
+          (raw as StoredHistoryLedger).version === 1 &&
+          typeof (raw as StoredHistoryLedger).entries === 'object'
+        ) {
+          const entries = (raw as StoredHistoryLedger).entries
+          for (const [k, v] of Object.entries(entries)) {
+            if (v && typeof v === 'object' && typeof v.activeTokens === 'number' && v.activeTokens > 0) {
+              memoryLedger.set(k, v)
+            }
+          }
+        }
+      } catch {
+        // ignore corrupt or empty ledger
+      }
+      return memoryLedger
+    }
+
+    /**
+     * Updates the content-free local lifetime session ledger with live scanned records,
+     * and restores any historical sessions whose raw transcript files were subsequently
+     * auto-pruned on disk (e.g. Claude Code's default 30-day `.last-cleanup`).
+     */
+    async function mergeWithHistoryLedger(
+      liveRecords: readonly UsageTurnRecord[],
+      config: PulseSettingsConfig
+    ): Promise<UsageTurnRecord[]> {
+      const ledger = await loadHistoryLedger()
+
+      const liveBySession = new Map<string, UsageTurnRecord[]>()
+      const liveSessionIds = new Set<string>()
+      for (const r of liveRecords) {
+        const key = `${r.agent}::${r.environment}::${r.sessionId}`
+        let arr = liveBySession.get(key)
+        if (!arr) {
+          arr = []
+          liveBySession.set(key, arr)
+        }
+        arr.push(r)
+        liveSessionIds.add(r.sessionId.toLowerCase())
+        const uuid = UUID_EXTRACT_RE.exec(r.sessionId)?.[0]?.toLowerCase()
+        if (uuid) liveSessionIds.add(uuid)
+      }
+
+      let ledgerDirty = false
+      for (const [key, list] of liveBySession.entries()) {
+        const first = list[0]!
+        let timestampMs = first.timestampMs
+        let model = first.model
+        let project = first.project
+        let isSubagent = first.isSubagent
+        let turnCount = 0
+        let timedDurationMs = 0
+        let inputTokens = 0
+        let cachedInputTokens = 0
+        let cacheWriteTokens = 0
+        let outputTokens = 0
+        let reasoningTokens = 0
+        let activeTokens = 0
+        let totalTokens = 0
+        let maxContextTokens = 0
+
+        for (const r of list) {
+          turnCount += r.archivedTurnCount && r.archivedTurnCount > 0 ? r.archivedTurnCount : 1
+          if (r.durationMs !== null && r.durationMs >= 150 && r.outputTokens > 0) {
+            timedDurationMs += r.durationMs
+          }
+          inputTokens += r.inputTokens
+          cachedInputTokens += r.cachedInputTokens
+          cacheWriteTokens += r.cacheWriteTokens
+          outputTokens += r.outputTokens
+          reasoningTokens += r.reasoningTokens
+          activeTokens += r.activeTokens
+          totalTokens += r.totalTokens
+          const ctx = r.inputTokens + r.cachedInputTokens + r.cacheWriteTokens
+          if (ctx > maxContextTokens && r.source !== 'orca-history') maxContextTokens = ctx
+          if (r.project && !project) project = r.project
+          if (r.isSubagent) isSubagent = true
+          if (r.timestampMs >= timestampMs) {
+            timestampMs = r.timestampMs
+            model = r.model
+          }
+        }
+
+        if (activeTokens <= 0) continue
+
+        const prev = ledger.get(key)
+        if (
+          !prev ||
+          activeTokens > prev.activeTokens ||
+          turnCount > prev.turnCount ||
+          (project && !prev.project)
+        ) {
+          ledger.set(key, {
+            agent: first.agent,
+            environment: first.environment,
+            sessionId: first.sessionId,
+            project: project ?? prev?.project ?? null,
+            isSubagent: isSubagent || Boolean(prev?.isSubagent),
+            model,
+            timestampMs: Math.max(timestampMs, prev?.timestampMs ?? 0),
+            turnCount: Math.max(turnCount, prev?.turnCount ?? 0),
+            timedDurationMs: Math.max(timedDurationMs, prev?.timedDurationMs ?? 0),
+            inputTokens: Math.max(inputTokens, prev?.inputTokens ?? 0),
+            cachedInputTokens: Math.max(cachedInputTokens, prev?.cachedInputTokens ?? 0),
+            cacheWriteTokens: Math.max(cacheWriteTokens, prev?.cacheWriteTokens ?? 0),
+            outputTokens: Math.max(outputTokens, prev?.outputTokens ?? 0),
+            reasoningTokens: Math.max(reasoningTokens, prev?.reasoningTokens ?? 0),
+            activeTokens: Math.max(activeTokens, prev?.activeTokens ?? 0),
+            totalTokens: Math.max(totalTokens, prev?.totalTokens ?? 0),
+            maxContextTokens: Math.max(maxContextTokens, prev?.maxContextTokens ?? 0)
+          })
+          ledgerDirty = true
+        }
+      }
+
+      if (ledgerDirty && hasCap('storage:own')) {
+        if (ledger.size > MAX_LEDGER_SESSIONS) {
+          const sortedKeys = [...ledger.entries()]
+            .sort((a, b) => b[1].timestampMs - a[1].timestampMs)
+            .slice(MAX_LEDGER_SESSIONS)
+          for (const [oldKey] of sortedKeys) {
+            ledger.delete(oldKey)
+          }
+        }
+        const serialized: StoredHistoryLedger = {
+          version: 1,
+          entries: Object.fromEntries(ledger.entries())
+        }
+        try {
+          await orca.storage.set(STORAGE_HISTORY_LEDGER_KEY, serialized)
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+
+      const combined: UsageTurnRecord[] = [...liveRecords]
+      for (const [key, entry] of ledger.entries()) {
+        if (liveBySession.has(key)) continue
+        const lowId = entry.sessionId.toLowerCase()
+        const uuid = UUID_EXTRACT_RE.exec(lowId)?.[0]?.toLowerCase()
+        if (liveSessionIds.has(lowId) || (uuid && liveSessionIds.has(uuid))) continue
+        if (!isAgentEnabledInConfig(entry.agent, entry.environment, config)) continue
+
+        combined.push({
+          id: `ledger:${key}`,
+          agent: entry.agent,
+          agentLabel: formatAgentLabel(entry.agent),
+          source: 'archived-ledger',
+          environment: entry.environment,
+          sessionId: entry.sessionId,
+          project: entry.project,
+          isSubagent: entry.isSubagent,
+          model: entry.model,
+          timestampMs: entry.timestampMs,
+          durationMs: entry.timedDurationMs >= 150 ? entry.timedDurationMs : null,
+          decodeDurationMs: null,
+          ttftMs: null,
+          inputTokens: entry.inputTokens,
+          cachedInputTokens: entry.cachedInputTokens,
+          cacheWriteTokens: entry.cacheWriteTokens,
+          outputTokens: entry.outputTokens,
+          reasoningTokens: entry.reasoningTokens,
+          activeTokens: entry.activeTokens,
+          totalTokens: entry.totalTokens,
+          archivedTurnCount: entry.turnCount,
+          archivedMaxContextTokens: entry.maxContextTokens
+        })
+      }
+
+      return combined
+    }
+
     async function syncStatusBar(
       snapshot: PulseSnapshot,
       config: PulseSettingsConfig
@@ -234,14 +476,16 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         Promise.resolve().then(() => scanner.scan(config))
       ])
 
+      const mergedRecords = await mergeWithHistoryLedger(scanRes.records, config)
+
       const dataset: CachedRawDataset = {
         scannedAtMs: nowMs,
         configSignature: sig,
-        records: scanRes.records,
+        records: mergedRecords,
         sources: scanRes.sources,
         orcaSessions,
         scanDurationMs: scanRes.scanDurationMs,
-        dataFingerprint: computeDataFingerprint(scanRes.records, orcaSessions)
+        dataFingerprint: computeDataFingerprint(mergedRecords, orcaSessions)
       }
       cachedDataset = dataset
       return dataset
@@ -325,8 +569,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         activePanelRange = targetRange
         const isForce = Boolean(input?.forceRescan)
         const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
-          forceDiskScan: isForce,
-          clearFileCache: isForce
+          forceDiskScan: isForce
         })
         lastBroadcastFingerprint = dataset.dataFingerprint
         return snapshot
@@ -390,8 +633,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         const config = await readConfig()
         const targetRange = activePanelRange ?? config.defaultRange
         const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
-          forceDiskScan: true,
-          clearFileCache: true
+          forceDiskScan: true
         })
         lastBroadcastFingerprint = dataset.dataFingerprint
         orca.panels.post('pulse.updated', { range: targetRange, snapshot })

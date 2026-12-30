@@ -11,6 +11,7 @@ export type TelemetrySourceKind =
   | 'wsl-sqlite'
   | 'orca-history'
   | 'otel-jsonl'
+  | 'archived-ledger'
 
 export type ExecutionEnvironment = 'local' | 'wsl'
 
@@ -47,6 +48,10 @@ export type UsageTurnRecord = {
   activeTokens: number
   /** Gross context + output tokens including cache hits: activeTokens + cachedInputTokens. */
   totalTokens: number
+  /** Original turn count when record is a restored per-session rollup from the local history ledger. */
+  archivedTurnCount?: number
+  /** Original peak single-turn context window size when restored from the local history ledger. */
+  archivedMaxContextTokens?: number
 }
 
 export type TokenTotals = {
@@ -195,6 +200,8 @@ export type PulseSnapshot = {
   generatedAtMs: number
   scanDurationMs: number
   range: TimeRangeKey
+  /** Earliest turn timestamp (ms) included in the selected range, or null if empty. */
+  earliestTimestampMs: number | null
   totals: TokenTotals
   todayTotals: TokenTotals
   throughput: PulseThroughputMetrics

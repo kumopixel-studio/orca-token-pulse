@@ -19,6 +19,7 @@ declare module 'node:fs' {
   export function readdirSync(path: string, options: { withFileTypes: true }): Dirent[]
   export function readdirSync(path: string): string[]
   export function readFileSync(path: string, encoding: 'utf8'): string
+  export function readFileSync(path: string): Uint8Array
   export function openSync(path: string, flags: 'r'): number
   export function readSync(
     fd: number,
@@ -72,6 +73,14 @@ declare module 'node:sqlite' {
     exec(sql: string): void
     close(): void
   }
+}
+
+declare module 'node:zlib' {
+  export function zstdDecompressSync(
+    buffer: Uint8Array,
+    options?: { maxOutputLength?: number }
+  ): Uint8Array
+  export function zstdCompressSync(buffer: Uint8Array): Uint8Array
 }
 
 declare var process: {

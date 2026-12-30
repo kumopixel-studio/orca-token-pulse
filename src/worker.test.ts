@@ -12,6 +12,31 @@ test('worker switches ranges instantaneously from memory cache with distinct tok
 
   try {
     mkdirSync(join(home, '.codex', 'sessions'), { recursive: true })
+    mkdirSync(join(home, '.claude', 'projects', 'oldProj'), { recursive: true })
+    const oldClaudeFile = join(home, '.claude', 'projects', 'oldProj', 'october-session.jsonl')
+    // Older than 30 days (Oct 20, 2026): included in 'all', excluded from '30d'
+    writeFileSync(
+      oldClaudeFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          cwd: 'C:\\Users\\Alice\\workspace\\legacy-october',
+          sessionId: 'claude-oct-20',
+          timestamp: '2026-10-20T08:00:00.000Z'
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'claude-oct-20',
+          requestId: 'req-oct-1',
+          timestamp: '2026-10-20T08:00:05.000Z',
+          message: {
+            model: 'claude-opus-5-5',
+            usage: { input_tokens: 2500, cache_read_input_tokens: 15000, output_tokens: 500 }
+          }
+        })
+      ].join('\n'),
+      'utf8'
+    )
     writeFileSync(
       join(home, '.codex', 'sessions', 'rollout-1.jsonl'),
       [
@@ -145,6 +170,35 @@ test('worker switches ranges instantaneously from memory cache with distinct tok
       range: 'today'
     })
     assert.equal(afterDisable.totals.activeTokens, 1_550)
+
+    // 3. Verify '30d' vs 'all', and verify permanent lifetime ledger survives 30-day raw file deletion!
+    const snap30d = await worker.request('pulse.getSnapshot', { range: '30d', forceRescan: false })
+    const snapAllBeforeDelete = await worker.request('pulse.getSnapshot', {
+      range: 'all',
+      forceRescan: false
+    })
+    assert.ok(snapAllBeforeDelete.totals.activeTokens > snap30d.totals.activeTokens)
+    assert.equal(
+      snapAllBeforeDelete.totals.activeTokens - snap30d.totals.activeTokens,
+      3_000 // Oct 20 Claude session: 2500 + 500 = 3000 active tokens
+    )
+    assert.equal(
+      snapAllBeforeDelete.earliestTimestampMs,
+      Date.parse('2026-10-20T08:00:05.000Z')
+    )
+
+    // Simulate Claude Code's 30-day `.last-cleanup` deleting the old raw .jsonl file from disk!
+    rmSync(oldClaudeFile, { force: true })
+    const snapAllAfterCleanup = await worker.request('pulse.getSnapshot', {
+      range: 'all',
+      forceRescan: true
+    })
+    // Local lifetime ledger permanently preserves the pruned >30d session!
+    assert.equal(
+      snapAllAfterCleanup.totals.activeTokens,
+      snapAllBeforeDelete.totals.activeTokens
+    )
+    assert.ok(snapAllAfterCleanup.projects.some((p) => p.project === 'legacy-october'))
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

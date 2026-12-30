@@ -2,10 +2,11 @@
 // Enriches project/workspace attribution, subagent lineage, and cross-platform XDG/IDE coverage.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, platform } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import * as zlib from 'node:zlib'
 import type {
   ExecutionEnvironment,
   PulseSettingsConfig,
@@ -23,6 +24,7 @@ import {
   parseClaudeJsonl,
   parseClineUiMessagesJson,
   parseCodexJsonl,
+  parseDshSessionJsonl,
   parseGeminiCliChatJson,
   parseOpenCodeMessageRow,
   parseOtelOrGenericJsonl,
@@ -77,13 +79,17 @@ type ScanTarget = {
     | 'opencode-json'
     | 'pi-jsonl'
     | 'omp-jsonl'
+    | 'dsh-jsonl'
     | 'cline-json'
     | 'roo-json'
     | 'kilo-json'
     | 'otel-jsonl'
 }
 
-const MAX_READ_BYTES = 24 * 1024 * 1024
+const DIRECT_READ_MAX_BYTES = 16 * 1024 * 1024
+const MAX_JSON_FILE_BYTES = 32 * 1024 * 1024
+const MAX_ZSTD_COMPRESSED_BYTES = 36 * 1024 * 1024
+const MAX_ZSTD_DECOMPRESSED_BYTES = 280 * 1024 * 1024
 
 export const DEFAULT_PULSE_SETTINGS: PulseSettingsConfig = {
   defaultRange: '7d',
@@ -156,6 +162,189 @@ function openReadOnlySqlite(dbPath: string): MinimalSqliteDb | null {
   }
 
   return null
+}
+
+function isZstdPath(filePath: string): boolean {
+  const lower = filePath.toLowerCase()
+  return lower.endsWith('.zst') || lower.endsWith('.zstd')
+}
+
+function stripJsonlArchiveExt(fileName: string): string {
+  return fileName
+    .replace(/\.jsonl\.zstd$/i, '')
+    .replace(/\.jsonl\.zst$/i, '')
+    .replace(/\.jsonl$/i, '')
+}
+
+function decompressZstdBuffer(compressed: Uint8Array): string | null {
+  const decoder = new TextDecoder('utf-8')
+  const zAny = zlib as unknown as {
+    zstdDecompressSync?: (buf: Uint8Array, opts?: { maxOutputLength?: number }) => Uint8Array
+  }
+  if (typeof zAny.zstdDecompressSync === 'function') {
+    try {
+      const out = zAny.zstdDecompressSync(compressed, {
+        maxOutputLength: MAX_ZSTD_DECOMPRESSED_BYTES
+      })
+      return decoder.decode(out)
+    } catch (err) {
+      const code = (err as { code?: string })?.code
+      if (code === 'ERR_BUFFER_TOO_LARGE' || code === 'Z_BUF_ERROR') return null
+      try {
+        const out = zAny.zstdDecompressSync(compressed)
+        if (out.byteLength > MAX_ZSTD_DECOMPRESSED_BYTES) return null
+        return decoder.decode(out)
+      } catch {
+        // try Bun native API below
+      }
+    }
+  }
+
+  const gBun = (
+    globalThis as unknown as {
+      Bun?: { zstdDecompressSync?: (data: Uint8Array) => Uint8Array }
+    }
+  ).Bun
+  if (gBun && typeof gBun.zstdDecompressSync === 'function') {
+    try {
+      const out = gBun.zstdDecompressSync(compressed)
+      if (out.byteLength > MAX_ZSTD_DECOMPRESSED_BYTES) return null
+      return decoder.decode(out)
+    } catch {
+      return null
+    }
+  }
+
+  return null
+}
+
+/**
+ * Memory-safe 2 MB chunked streaming reader for large (>16 MB, up to multi-GB) JSONL transcripts.
+ * Discards multi-megabyte base64 tool outputs on the fly while preserving all token usage,
+ * timing, model, and workspace metadata lines needed by the parsers.
+ */
+function readLargeJsonlCompacted(filePath: string, kind: ScanTarget['kind']): string {
+  const fd = openSync(filePath, 'r')
+  const buf = new Uint8Array(2 * 1024 * 1024)
+  const decoder = new TextDecoder('utf-8')
+  let rem = ''
+  const kept: string[] = []
+
+  const processLine = (line: string) => {
+    if (!line || line[0] !== '{') return
+
+    if (kind === 'claude-jsonl') {
+      if (line.includes('"usage"')) {
+        if (line.length < 10 * 1024 * 1024) kept.push(line)
+        return
+      }
+      if (line.length > 8192) {
+        const tsM = /"timestamp"\s*:\s*"([^"]+)"/.exec(line)
+        if (tsM) {
+          const cwdM = /"cwd"\s*:\s*"([^"\\]+(?:\\.[^"\\]*)*)"/.exec(line)
+          kept.push(
+            `{"type":"user","timestamp":"${tsM[1]}"${cwdM ? `,"cwd":"${cwdM[1]}"` : ''}}`
+          )
+        }
+        return
+      }
+      if (line.includes('"user"') || line.includes('"tool_result"') || line.includes('"cwd"')) {
+        kept.push(line)
+      }
+      return
+    }
+
+    if (kind === 'codex-jsonl') {
+      if (
+        line.includes('"token_usage_record"') ||
+        line.includes('"token_count"') ||
+        line.includes('"turn_context"') ||
+        line.includes('"session_meta"') ||
+        line.includes('"task_started"')
+      ) {
+        if (line.length < 4 * 1024 * 1024) kept.push(line)
+        return
+      }
+      if (
+        line.includes('"function_call_output"') ||
+        line.includes('"custom_tool_call_output"') ||
+        line.includes('"role":"user"')
+      ) {
+        if (line.length <= 4096) {
+          kept.push(line)
+        } else {
+          const tsM = /"timestamp"\s*:\s*"([^"]+)"/.exec(line)
+          if (tsM) {
+            kept.push(
+              `{"timestamp":"${tsM[1]}","type":"response_item","payload":{"type":"function_call_output"}}`
+            )
+          }
+        }
+      }
+      return
+    }
+
+    if (kind === 'antigravity-jsonl') {
+      if (line.includes('"PLANNER_RESPONSE"')) {
+        if (line.length < 4 * 1024 * 1024) kept.push(line)
+        return
+      }
+      if (line.length <= 4096) {
+        if (line.includes('"GENERIC"') || line.includes('"USER_INPUT"')) kept.push(line)
+      } else if (line.includes('"GENERIC"')) {
+        const tsM = /"created_at"\s*:\s*"([^"]+)"/.exec(line)
+        if (tsM) kept.push(`{"type":"GENERIC","created_at":"${tsM[1]}"}`)
+      }
+      return
+    }
+
+    // pi-jsonl, omp-jsonl, dsh-jsonl, otel-jsonl
+    if (
+      line.includes('"usage"') ||
+      line.includes('"tokens"') ||
+      line.includes('"session"') ||
+      line.includes('"model/selection"') ||
+      line.includes('"step/start"') ||
+      line.includes('"turn/start"')
+    ) {
+      if (line.length < 4 * 1024 * 1024) kept.push(line)
+      return
+    }
+    if (line.length <= 4096 && (line.includes('"user"') || line.includes('"tool"'))) {
+      kept.push(line)
+    }
+  }
+
+  try {
+    let bytesRead = 0
+    while ((bytesRead = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      const chunkStr = decoder.decode(buf.subarray(0, bytesRead), { stream: true })
+      let nl = chunkStr.indexOf('\n')
+      if (nl === -1) {
+        // Middle of a single giant multi-MB line (e.g. base64 video/image tool result):
+        // retain prefix up to 64 KB so timestamp regex still works unless "usage" is present.
+        if (rem.length < 65536 || rem.includes('"usage"') || chunkStr.includes('"usage"')) {
+          if (rem.length < 10 * 1024 * 1024) rem += chunkStr
+        }
+        continue
+      }
+      processLine((rem + chunkStr.slice(0, nl)).trim())
+      rem = ''
+      let start = nl + 1
+      while ((nl = chunkStr.indexOf('\n', start)) !== -1) {
+        processLine(chunkStr.slice(start, nl).trim())
+        start = nl + 1
+      }
+      rem = chunkStr.slice(start)
+    }
+    const tail = decoder.decode()
+    if (tail) rem += tail
+    if (rem.trim()) processLine(rem.trim())
+  } finally {
+    closeSync(fd)
+  }
+
+  return kept.join('\n')
 }
 
 export class TokenPulseScanner {
@@ -339,6 +528,15 @@ export class TokenPulseScanner {
           environment: env,
           rootPath: join(rootHome, '.omp', 'agent', 'sessions'),
           kind: 'omp-jsonl'
+        },
+        {
+          id: `dsh-agent-${suffix}`,
+          settingKey: 'enablePi',
+          label: env === 'wsl' ? 'DSH Agent (WSL)' : 'DSH Agent',
+          enabled: config.enablePi && (env !== 'wsl' || config.enableWslScan),
+          environment: env,
+          rootPath: join(rootHome, '.dsh', 'sessions'),
+          kind: 'dsh-jsonl'
         }
       )
     }
@@ -453,7 +651,7 @@ export class TokenPulseScanner {
 
     const results: string[] = []
     const walk = (dir: string, depth: number) => {
-      if (depth > maxDepth || results.length >= 2500) return
+      if (depth > maxDepth || results.length >= 15000) return
       let entries
       try {
         entries = readdirSync(dir, { withFileTypes: true })
@@ -586,6 +784,7 @@ export class TokenPulseScanner {
 
   private parseCachedFile(
     filePath: string,
+    kind: ScanTarget['kind'],
     parser: (content: string) => UsageTurnRecord[]
   ): UsageTurnRecord[] {
     if (!isCompliantPath(filePath)) {
@@ -601,19 +800,40 @@ export class TokenPulseScanner {
       return []
     }
 
-    if (st.size <= 0 || st.size > MAX_READ_BYTES) return []
+    if (st.size <= 0) return []
+
+    const isZstd = isZstdPath(filePath)
+    const isJsonl =
+      kind === 'claude-jsonl' ||
+      kind === 'codex-jsonl' ||
+      kind === 'antigravity-jsonl' ||
+      kind === 'pi-jsonl' ||
+      kind === 'omp-jsonl' ||
+      kind === 'dsh-jsonl' ||
+      kind === 'otel-jsonl'
+
+    if (isZstd && st.size > MAX_ZSTD_COMPRESSED_BYTES) return []
+    if (!isZstd && !isJsonl && st.size > MAX_JSON_FILE_BYTES) return []
 
     const cached = this.fileCache.get(filePath)
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
       return cached.records
     }
 
-    let content = ''
+    let content: string | null = null
     try {
-      content = readFileSync(filePath, 'utf8')
+      if (isZstd) {
+        content = decompressZstdBuffer(readFileSync(filePath))
+      } else if (isJsonl && st.size > DIRECT_READ_MAX_BYTES) {
+        content = readLargeJsonlCompacted(filePath, kind)
+      } else {
+        content = readFileSync(filePath, 'utf8')
+      }
     } catch {
       return cached?.records ?? []
     }
+
+    if (!content) return []
 
     const records = parser(content)
     this.fileCache.set(filePath, {
@@ -674,38 +894,46 @@ export class TokenPulseScanner {
     try {
       // Strictly query ONLY session_message joined with session_v2 directory/parent_id;
       // never touch account, control_account, credential, or env_secret!
-      let rows: Record<string, unknown>[]
-      try {
-        rows = db
-          .prepare(
-            'SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, s.directory, s.parent_id FROM session_message m LEFT JOIN session_v2 s ON s.id = m.session_id WHERE m.type = ? AND m.time_updated >= ? ORDER BY m.time_updated ASC LIMIT 10000'
-          )
-          .all('assistant', state.maxTimeUpdated)
-      } catch {
-        rows = db
-          .prepare(
-            'SELECT id, session_id, time_created, time_updated, data FROM session_message WHERE type = ? AND time_updated >= ? ORDER BY time_updated ASC LIMIT 10000'
-          )
-          .all('assistant', state.maxTimeUpdated)
-      }
+      const batchLimit = 10000
+      let safetyPages = 0
+      while (safetyPages < 50) {
+        safetyPages++
+        let rows: Record<string, unknown>[]
+        try {
+          rows = db
+            .prepare(
+              `SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, s.directory, s.parent_id FROM session_message m LEFT JOIN session_v2 s ON s.id = m.session_id WHERE m.type = ? AND m.time_updated >= ? ORDER BY m.time_updated ASC LIMIT ${batchLimit}`
+            )
+            .all('assistant', state.maxTimeUpdated)
+        } catch {
+          rows = db
+            .prepare(
+              `SELECT id, session_id, time_created, time_updated, data FROM session_message WHERE type = ? AND time_updated >= ? ORDER BY time_updated ASC LIMIT ${batchLimit}`
+            )
+            .all('assistant', state.maxTimeUpdated)
+        }
 
-      for (const r of rows) {
-        const row: OpenCodeMessageRow = {
-          id: typeof r.id === 'string' ? r.id : String(r.id ?? ''),
-          session_id: typeof r.session_id === 'string' ? r.session_id : 'opencode',
-          time_created: typeof r.time_created === 'number' ? r.time_created : 0,
-          time_updated: typeof r.time_updated === 'number' ? r.time_updated : 0,
-          data: typeof r.data === 'string' ? r.data : '',
-          directory: typeof r.directory === 'string' ? r.directory : null,
-          parent_id: typeof r.parent_id === 'string' ? r.parent_id : null
+        let prevMax = state.maxTimeUpdated
+        for (const r of rows) {
+          const row: OpenCodeMessageRow = {
+            id: typeof r.id === 'string' ? r.id : String(r.id ?? ''),
+            session_id: typeof r.session_id === 'string' ? r.session_id : 'opencode',
+            time_created: typeof r.time_created === 'number' ? r.time_created : 0,
+            time_updated: typeof r.time_updated === 'number' ? r.time_updated : 0,
+            data: typeof r.data === 'string' ? r.data : '',
+            directory: typeof r.directory === 'string' ? r.directory : null,
+            parent_id: typeof r.parent_id === 'string' ? r.parent_id : null
+          }
+          if (row.time_updated > state.maxTimeUpdated) {
+            state.maxTimeUpdated = row.time_updated
+          }
+          const parsed = parseOpenCodeMessageRow(row, environment, true)
+          if (parsed) {
+            state.recordsById.set(row.id, parsed)
+          }
         }
-        if (row.time_updated > state.maxTimeUpdated) {
-          state.maxTimeUpdated = row.time_updated
-        }
-        const parsed = parseOpenCodeMessageRow(row, environment, true)
-        if (parsed) {
-          state.recordsById.set(row.id, parsed)
-        }
+        if (rows.length < batchLimit || state.maxTimeUpdated <= prevMax) break
+        state.maxTimeUpdated += 1
       }
       state.mtimeMs = effectiveMtime
       state.size = effectiveSize
@@ -763,21 +991,22 @@ export class TokenPulseScanner {
       const targetRecords: UsageTurnRecord[] = []
 
       if (target.enabled && detectedOnDisk) {
+        const isJsonlOrZstd = (_f: string, name: string) => {
+          const low = name.toLowerCase()
+          return low.endsWith('.jsonl') || low.endsWith('.jsonl.zst') || low.endsWith('.jsonl.zstd')
+        }
+
         if (target.kind === 'claude-jsonl') {
-          files = this.collectMatchingFiles(
-            target.rootPath,
-            (_f, name) => name.endsWith('.jsonl'),
-            5
-          )
+          files = this.collectMatchingFiles(target.rootPath, isJsonlOrZstd, 5)
           for (const f of files) {
             const norm = f.replace(/\\/g, '/')
             const isSub = norm.includes('/subagents/')
             const folderHint = isSub
               ? basename(dirname(dirname(dirname(f))))
               : basename(dirname(f))
-            const hint = basename(f, '.jsonl')
+            const hint = stripJsonlArchiveExt(basename(f))
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) =>
+              ...this.parseCachedFile(f, target.kind, (c) =>
                 parseClaudeJsonl(c, hint, target.environment, {
                   projectHint: folderHint,
                   isSubagentHint: isSub
@@ -786,15 +1015,13 @@ export class TokenPulseScanner {
             )
           }
         } else if (target.kind === 'codex-jsonl') {
-          files = this.collectMatchingFiles(
-            target.rootPath,
-            (_f, name) => name.endsWith('.jsonl'),
-            5
-          )
+          files = this.collectMatchingFiles(target.rootPath, isJsonlOrZstd, 5)
           for (const f of files) {
-            const hint = basename(f, '.jsonl')
+            const hint = stripJsonlArchiveExt(basename(f))
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) => parseCodexJsonl(c, hint, target.environment))
+              ...this.parseCachedFile(f, target.kind, (c) =>
+                parseCodexJsonl(c, hint, target.environment)
+              )
             )
           }
         } else if (target.kind === 'antigravity-jsonl') {
@@ -813,7 +1040,7 @@ export class TokenPulseScanner {
             )
             const convMeta = metaMap.get(convId)
 
-            const records = this.parseCachedFile(f, (c) =>
+            const records = this.parseCachedFile(f, target.kind, (c) =>
               parseAntigravityTranscriptJsonl(c, convId || 'agy', target.environment, {
                 projectHint: convMeta?.project ?? null,
                 isSubagentHint: convMeta?.isSubagent ?? false
@@ -838,7 +1065,7 @@ export class TokenPulseScanner {
           for (const f of files) {
             const hint = basename(f, '.json')
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) =>
+              ...this.parseCachedFile(f, target.kind, (c) =>
                 parseGeminiCliChatJson(c, hint, target.environment, agentId)
               )
             )
@@ -853,7 +1080,7 @@ export class TokenPulseScanner {
             const sessionHint = basename(dirname(f))
             const idHint = basename(f, '.json')
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) => {
+              ...this.parseCachedFile(f, target.kind, (c) => {
                 const rec = parseOpenCodeMessageRow(
                   {
                     id: idHint,
@@ -871,17 +1098,24 @@ export class TokenPulseScanner {
           }
         } else if (target.kind === 'pi-jsonl' || target.kind === 'omp-jsonl') {
           const agentId = target.kind === 'omp-jsonl' ? 'omp' : 'pi'
-          files = this.collectMatchingFiles(
-            target.rootPath,
-            (_f, name) => name.endsWith('.jsonl'),
-            4
-          )
+          files = this.collectMatchingFiles(target.rootPath, isJsonlOrZstd, 4)
           for (const f of files) {
-            const hint = basename(f, '.jsonl')
+            const hint = stripJsonlArchiveExt(basename(f))
             const folderHint = basename(dirname(f))
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) =>
+              ...this.parseCachedFile(f, target.kind, (c) =>
                 parsePiSessionJsonl(c, hint, target.environment, agentId, folderHint)
+              )
+            )
+          }
+        } else if (target.kind === 'dsh-jsonl') {
+          files = this.collectMatchingFiles(target.rootPath, isJsonlOrZstd, 4)
+          for (const f of files) {
+            const sessionDir = basename(dirname(f))
+            const workspaceDir = basename(dirname(dirname(f)))
+            targetRecords.push(
+              ...this.parseCachedFile(f, target.kind, (c) =>
+                parseDshSessionJsonl(c, sessionDir, target.environment, workspaceDir)
               )
             )
           }
@@ -904,21 +1138,17 @@ export class TokenPulseScanner {
           for (const f of files) {
             const taskId = basename(dirname(f))
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) =>
+              ...this.parseCachedFile(f, target.kind, (c) =>
                 parseClineUiMessagesJson(c, agentId, taskId, target.environment)
               )
             )
           }
         } else if (target.kind === 'otel-jsonl') {
-          files = this.collectMatchingFiles(
-            target.rootPath,
-            (_f, name) => name.endsWith('.jsonl'),
-            4
-          )
+          files = this.collectMatchingFiles(target.rootPath, isJsonlOrZstd, 4)
           for (const f of files) {
-            const hint = basename(f, '.jsonl')
+            const hint = stripJsonlArchiveExt(basename(f))
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) =>
+              ...this.parseCachedFile(f, target.kind, (c) =>
                 parseOtelOrGenericJsonl(c, hint, target.environment)
               )
             )
@@ -935,6 +1165,7 @@ export class TokenPulseScanner {
         !target.id.includes('storage') &&
         !target.id.includes('qwen-') &&
         !target.id.includes('omp-') &&
+        !target.id.includes('dsh-') &&
         !target.id.includes('-cursor') &&
         !target.id.includes('-windsurf') &&
         !target.id.includes('-vscodium') &&

@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.3.0 (2026-12-30)
+
+- **打通全机历史压缩归档与百 MB 级大文件流式解析**：
+  - 新增原生 Zstandard（`.jsonl.zst` / `.jsonl.zstd`）解压支持，完整覆盖 OpenAI Codex 自动压缩的早期历史会话与归档（`~/.codex/sessions/**/*.jsonl.zst`、`archived_sessions`）以及 **DSH Agent / DeepSeek Harness**（`~/.dsh/sessions/**/session.v*.jsonl.zstd`）。
+  - 新增 2 MB 零内存膨胀流式分块 JSONL 读取器，彻底解除此前 24 MB 单文件体积上限，完整找回百 MB 级长程 Claude Code / Codex / Antigravity 会话消耗。
+- **新增永久本地历史会话账本（防 30 天自动清理丢失）与「全部」起始日期标记**：
+  - 在插件本地 `orca.storage` 中持久化纯数值会话汇总账本（零提示词与正文）：即使 Claude Code 等客户端执行默认 30 天 `.last-cleanup` 删除旧 `.jsonl` 源文件，「全部」周期仍永久保留该机器的历史累计消耗。
+  - 切换到「全部」周期时，消耗卡片标题自动展示本机最早记录起始日期（如 `实际消耗 Token · 全部 (2026-10-21 起)`）。
+
 ## v2.2.0 (2026-12-30)
 
 - **新增跨 Agent 工作区「项目」消耗归属页签**：

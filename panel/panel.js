@@ -13,6 +13,7 @@
     omp: '#be185d',
     cline: '#4f46e5',
     'roo-code': '#0d9488',
+    dsh: '#0284c7',
     copilot: '#6366f1'
   }
   const FALLBACK_COLORS = ['#2563eb', '#059669', '#7c3aed', '#d97706', '#0891b2', '#db2777', '#4f46e5']
@@ -29,7 +30,7 @@
     { key: 'enableCodex', label: 'OpenAI Codex' },
     { key: 'enableGeminiAntigravity', label: 'Antigravity / Gemini / Qwen' },
     { key: 'enableOpenCode', label: 'OpenCode' },
-    { key: 'enablePi', label: 'Pi / Oh-My-Pi' },
+    { key: 'enablePi', label: 'Pi / Oh-My-Pi / DSH' },
     { key: 'enableVsCodeAgents', label: 'Cline / Roo / Kilo' },
     { key: 'enableWslScan', label: 'WSL 子系统' },
     { key: 'enableOrcaHistoryFallback', label: 'Orca 会话补充' }
@@ -86,6 +87,15 @@
     const hh = String(d.getHours()).padStart(2, '0')
     const mm = String(d.getMinutes()).padStart(2, '0')
     return `${mo}-${day} ${hh}:${mm}`
+  }
+
+  function fmtYmd(ms) {
+    if (!ms) return ''
+    const d = new Date(ms)
+    const y = d.getFullYear()
+    const mo = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    return `${y}-${mo}-${day}`
   }
 
   function snapshotSignature(snap) {
@@ -489,6 +499,11 @@
         ? fmtTok(Math.round(tot.outputTokens / tot.turnCount))
         : '0'
 
+    const consumptionHeading =
+      snap.range === 'all' && snap.earliestTimestampMs
+        ? `实际消耗 Token · 全部 (${fmtYmd(snap.earliestTimestampMs)} 起)`
+        : `实际消耗 Token · ${periodLabel}`
+
     return el('section', { className: 'card' }, [
       el('div', { className: 'card-top' }, [
         el(
@@ -497,7 +512,7 @@
             className: 'label-row',
             title: '实际消耗 = 新增输入 + 缓存写入 + 模型生成输出（不含上下文缓存重复命中）'
           },
-          [el('span', { textContent: `实际消耗 Token · ${periodLabel}` })]
+          [el('span', { textContent: consumptionHeading })]
         ),
         snap.range !== 'today'
           ? el('span', {

@@ -2,6 +2,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as zlib from 'node:zlib'
 import { assert, test } from 'orca/testing'
 import { formatCompactTokens } from './format'
 import { buildPulseSnapshot, formatSnapshotCsv } from './scanner/aggregator'
@@ -12,6 +13,7 @@ import {
   parseClaudeJsonl,
   parseClineUiMessagesJson,
   parseCodexJsonl,
+  parseDshSessionJsonl,
   parseOpenCodeMessageRow,
   parseOtelOrGenericJsonl,
   parsePiSessionJsonl
@@ -72,6 +74,14 @@ test('compliance guard blocks every credential, secret, cookie, and auth file', 
   assert.equal(
     extractProjectName('C:\\Users\\Alice\\.orca\\bots\\daily-triage'),
     'Bot · daily-triage'
+  )
+  assert.equal(
+    extractProjectName('--C-Users-Alice-workspace-~8C03~7814AIGC--'),
+    '调研AIGC'
+  )
+  assert.equal(
+    extractProjectName('--C-Users-Alice-.orca-bots-pull-request-review--'),
+    'Bot · pull-request-review'
   )
   assert.equal(
     extractProjectName('C:\\Users\\Alice\\AppData\\Roaming\\orca\\chat-scratch\\abc'),
@@ -298,6 +308,54 @@ test('OpenCode, Pi, Cline, and OTEL parsers populate activeTokens and TTFT accur
     'otel-1'
   )
   assert.equal(otelRecords[0]!.activeTokens, 920)
+
+  const dshRecords = parseDshSessionJsonl(
+    [
+      JSON.stringify({
+        type: 'session',
+        id: 'dsh-sess-1',
+        createdAt: 1_760_790_000_000,
+        cwd: 'C:\\Users\\Alice\\workspace\\deepseek-lab',
+        delegationDepth: 0
+      }),
+      JSON.stringify({
+        type: 'model/selection',
+        time: 1_760_790_000_100,
+        data: { provider: 'deepseek', model: 'deepseek-flash' }
+      }),
+      JSON.stringify({
+        type: 'step/start',
+        seq: 5,
+        time: 1_760_790_001_000,
+        data: { turn: 1, step: 1 }
+      }),
+      JSON.stringify({
+        type: 'assistant/message',
+        seq: 6,
+        time: 1_760_790_003_000,
+        data: {
+          turn: 1,
+          step: 1,
+          usage: {
+            inputTokens: 2000,
+            outputTokens: 300,
+            cacheReadTokens: 12000,
+            cacheWriteTokens: 0,
+            totalTokens: 14300
+          }
+        }
+      })
+    ].join('\n'),
+    'dsh-hint',
+    'local',
+    '--C-Users-Alice-workspace-deepseek-lab--'
+  )
+  assert.equal(dshRecords.length, 1)
+  assert.equal(dshRecords[0]!.agent, 'dsh')
+  assert.equal(dshRecords[0]!.project, 'deepseek-lab')
+  assert.equal(dshRecords[0]!.activeTokens, 2300)
+  assert.equal(dshRecords[0]!.cachedInputTokens, 12000)
+  assert.equal(dshRecords[0]!.durationMs, 2000)
 })
 
 test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by activeTokens', () => {
@@ -308,6 +366,48 @@ test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by ac
   try {
     mkdirSync(join(home, '.claude', 'projects', 'projA'), { recursive: true })
     mkdirSync(join(home, '.codex', 'sessions', '2026', '12', '30'), { recursive: true })
+    mkdirSync(
+      join(home, '.dsh', 'sessions', '--C-Users-Alice-workspace-dsh-october--', 'sess-oct'),
+      { recursive: true }
+    )
+
+    // Write a >30-day-old zstd-compressed DSH archive session (October 2026)
+    const zAny = zlib as unknown as { zstdCompressSync?: (b: Uint8Array) => Uint8Array }
+    if (typeof zAny.zstdCompressSync === 'function') {
+      const octDshJsonl = [
+        JSON.stringify({
+          type: 'session',
+          id: 'dsh-oct-1',
+          createdAt: Date.parse('2026-10-18T12:00:00.000Z'),
+          cwd: 'C:\\Users\\Alice\\workspace\\dsh-october'
+        }),
+        JSON.stringify({
+          type: 'step/start',
+          seq: 1,
+          time: Date.parse('2026-10-18T12:00:01.000Z'),
+          data: {}
+        }),
+        JSON.stringify({
+          type: 'assistant/message',
+          seq: 2,
+          time: Date.parse('2026-10-18T12:00:03.000Z'),
+          data: {
+            usage: { inputTokens: 5000, outputTokens: 500, cacheReadTokens: 10000 }
+          }
+        })
+      ].join('\n')
+      writeFileSync(
+        join(
+          home,
+          '.dsh',
+          'sessions',
+          '--C-Users-Alice-workspace-dsh-october--',
+          'sess-oct',
+          'session.v4.jsonl.zstd'
+        ),
+        zAny.zstdCompressSync(new TextEncoder().encode(octDshJsonl))
+      )
+    }
 
     writeFileSync(join(home, '.claude', '.credentials.json'), '{"secret":"never-read"}', 'utf8')
     writeFileSync(join(home, '.codex', 'auth.json'), '{"token":"never-read"}', 'utf8')
@@ -379,7 +479,7 @@ test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by ac
     })
 
     const scan1 = scanner.scan(DEFAULT_PULSE_SETTINGS)
-    assert.equal(scan1.records.length, 2)
+    assert.ok(scan1.records.length >= 2)
     assert.ok(scan1.credentialFilesBlocked >= 1)
 
     const snap = buildPulseSnapshot({
@@ -431,6 +531,22 @@ test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by ac
 
     const csv = formatSnapshotCsv(snap)
     assert.ok(csv.includes('Project,orca-token-pulse'))
+
+    // 'all' includes the >30-day-old zstd-compressed October DSH session (3000 + 5500 = 8500)
+    const snapAll = buildPulseSnapshot({
+      records: scan1.records,
+      orcaSessions: [],
+      enableOrcaHistoryFallback: false,
+      sources: scan1.sources,
+      range: 'all',
+      nowMs,
+      peakResetAtMs: 0,
+      scanDurationMs: scan1.scanDurationMs
+    })
+    if (scan1.records.length === 3) {
+      assert.equal(snapAll.totals.activeTokens, 7_600) // 700 (Claude) + 1400 (Codex) + 5500 (DSH Oct)
+      assert.equal(snapAll.earliestTimestampMs, Date.parse('2026-10-18T12:00:03.000Z'))
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

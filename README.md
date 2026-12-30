@@ -9,7 +9,9 @@
   - 将**「实际消耗 Token（新增输入 + 缓存写入 + 生成输出）」**与**「上下文缓存复用（Cache Read）」**清晰分离，避免多轮工具循环中的巨量前缀缓存重读导致总数字虚高；达 1 亿（`>= 100,000,000`）统一按 `B`（如 `0.19B`、`1.87B`）展示。
   - 深度拆解**「上下文深度（单轮均值 / 峰值）」**、**「思考推理 Token 占比」**与**「子 Agent 派生消耗占比」**，精准定位长上下文膨胀与子任务开销。
 - **跨 Agent 项目 / Worktree 归属聚合**：自动把不同 Agent（包括 Orca `.t3/worktrees` 分支工作树与 `.orca/bots`）在同一代码仓库上产生的消耗归并至对应项目名下，支持按项目检索会话与导出 CSV。
-- **全机多 Agent 覆盖与去重**：原生支持 **Claude Code（含 XDG 目录）、OpenAI Codex、Google Antigravity、Gemini CLI、Qwen Code、OpenCode（含 TTFT 与纯流式解码速率）、Pi / Oh-My-Pi、Cline / Roo Code / Kilo Code（VS Code / Cursor / Windsurf / VSCodium / Trae）、WSL 发行版**，并通过 Orca 官方 `agent.listSessions` 只读接口按会话 UUID 去重补充 **GitHub Copilot、Grok、Kimi** 等其他 Agent。
+- **全机多 Agent 覆盖、压缩归档解析与永久本地账本**：
+  - 原生支持 **Claude Code（含 XDG 目录）、OpenAI Codex（含 `.jsonl.zst` 压缩历史归档）、Google Antigravity、Gemini CLI、Qwen Code、OpenCode（含 TTFT 与纯流式解码速率）、DSH Agent / DeepSeek Harness（含 `.jsonl.zstd` 压缩归档）、Pi / Oh-My-Pi、Cline / Roo Code / Kilo Code（VS Code / Cursor / Windsurf / VSCodium / Trae）、WSL 发行版**，并通过 Orca 官方 `agent.listSessions` 只读接口按会话 UUID 去重补充 **GitHub Copilot、Grok、Kimi** 等其他 Agent。
+  - 支持流式分块解析百 MB 级超大 JSONL 会话文件，并在 `orca.storage` 内维护**零对话正文的永久历史会话数值账本**：即使 Claude Code 等客户端默认自动清理超过 30 天的原始 `.jsonl` 日志，「全部」周期依然永久保留本机历史累计消耗。
 
 ---
 

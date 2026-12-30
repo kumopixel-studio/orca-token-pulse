@@ -107,9 +107,12 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
   let totalTokens = 0
   let maxContextTokens = 0
   let contextTurnCount = 0
+  let turnCount = 0
   const sessions = new Set<string>()
 
   for (const r of records) {
+    const recTurns = r.archivedTurnCount && r.archivedTurnCount > 0 ? r.archivedTurnCount : 1
+    turnCount += recTurns
     inputTokens += r.inputTokens
     cachedInputTokens += r.cachedInputTokens
     cacheWriteTokens += r.cacheWriteTokens
@@ -119,10 +122,18 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
     if (r.isSubagent) subagentActiveTokens += r.activeTokens
     totalTokens += r.totalTokens
 
-    const turnContext = r.inputTokens + r.cachedInputTokens + r.cacheWriteTokens
-    if (turnContext > 0 && r.source !== 'orca-history') {
-      contextTurnCount++
-      if (turnContext > maxContextTokens) maxContextTokens = turnContext
+    if (r.source === 'archived-ledger') {
+      const peakCtx = r.archivedMaxContextTokens ?? 0
+      if (peakCtx > 0) {
+        contextTurnCount += recTurns
+        if (peakCtx > maxContextTokens) maxContextTokens = peakCtx
+      }
+    } else if (r.source !== 'orca-history') {
+      const turnContext = r.inputTokens + r.cachedInputTokens + r.cacheWriteTokens
+      if (turnContext > 0) {
+        contextTurnCount++
+        if (turnContext > maxContextTokens) maxContextTokens = turnContext
+      }
     }
 
     sessions.add(`${r.agent}:${r.sessionId}`)
@@ -146,7 +157,7 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
     cacheHitRate,
     avgContextTokens,
     maxContextTokens,
-    turnCount: records.length,
+    turnCount,
     sessionCount: sessions.size
   }
 }
@@ -323,6 +334,13 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   const rangeRecords = mergedRecords.filter((r) => r.timestampMs >= rangeStartMs)
   const todayRecords = mergedRecords.filter((r) => r.timestampMs >= todayStartMs)
 
+  let earliestTimestampMs: number | null = null
+  for (const r of rangeRecords) {
+    if (r.timestampMs > 0 && (earliestTimestampMs === null || r.timestampMs < earliestTimestampMs)) {
+      earliestTimestampMs = r.timestampMs
+    }
+  }
+
   const totals = computeTotals(rangeRecords)
   const todayTotals = computeTotals(todayRecords)
 
@@ -489,7 +507,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       cachedInputTokens: dTotals.cachedInputTokens,
       cacheWriteTokens: dTotals.cacheWriteTokens,
       avgOutputTokPerSec: speed.avg,
-      turnCount: list.length,
+      turnCount: dTotals.turnCount,
       byAgent
     })
   }
@@ -508,7 +526,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     if (bucket) {
       bucket.activeTokens += r.activeTokens
       bucket.outputTokens += r.outputTokens
-      bucket.turnCount += 1
+      bucket.turnCount += r.archivedTurnCount && r.archivedTurnCount > 0 ? r.archivedTurnCount : 1
     }
   }
 
@@ -552,13 +570,21 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     let outputTokens = 0
     let cachedInputTokens = 0
     let maxContextTokens = 0
+    let sessionTurnCount = 0
     for (const item of list) {
+      sessionTurnCount +=
+        item.archivedTurnCount && item.archivedTurnCount > 0 ? item.archivedTurnCount : 1
       activeTokens += item.activeTokens
       totalTokens += item.totalTokens
       outputTokens += item.outputTokens
       cachedInputTokens += item.cachedInputTokens
-      const ctx = item.inputTokens + item.cachedInputTokens + item.cacheWriteTokens
-      if (ctx > maxContextTokens && item.source !== 'orca-history') maxContextTokens = ctx
+      if (item.source === 'archived-ledger') {
+        const peakCtx = item.archivedMaxContextTokens ?? 0
+        if (peakCtx > maxContextTokens) maxContextTokens = peakCtx
+      } else if (item.source !== 'orca-history') {
+        const ctx = item.inputTokens + item.cachedInputTokens + item.cacheWriteTokens
+        if (ctx > maxContextTokens) maxContextTokens = ctx
+      }
       if (item.project && !sessionProject) sessionProject = item.project
       if (item.timestampMs >= updatedAtMs) {
         updatedAtMs = item.timestampMs
@@ -576,7 +602,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       project: sessionProject,
       model: latestModel,
       updatedAtMs,
-      turnCount: list.length,
+      turnCount: sessionTurnCount,
       activeTokens,
       totalTokens,
       outputTokens,
@@ -593,6 +619,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     generatedAtMs: nowMs,
     scanDurationMs,
     range,
+    earliestTimestampMs,
     totals,
     todayTotals,
     throughput,
