@@ -48,9 +48,9 @@ export function buildStatusBarPayload(
   const tp = snapshot.throughput
   const rateText = formatTokPerSec(tp.avgOutputTokPerSec)
 
-  const todayActive = snapshot.todayTotals.activeTokens
-  const activeCount = todayActive > 0 ? todayActive : snapshot.totals.activeTokens
-  const tokenText = formatCompactTokens(activeCount)
+  const todayTotal = snapshot.todayTotals.totalTokens
+  const displayTotal = todayTotal > 0 ? todayTotal : snapshot.totals.totalTokens
+  const tokenText = formatCompactTokens(displayTotal)
 
   let text = `${rateText} · ${tokenText}`
   if (mode === 'tokPerSec') text = rateText
@@ -58,10 +58,9 @@ export function buildStatusBarPayload(
   if (text.length > 62) text = text.slice(0, 62)
 
   const todayCache = snapshot.todayTotals.cachedInputTokens
-  const todayGross = snapshot.todayTotals.totalTokens
   const tooltip = [
     `均值 ${tp.avgOutputTokPerSec.toFixed(1)} tok/s · P95 ${tp.p95OutputTokPerSec.toFixed(1)} tok/s`,
-    `今日实际 ${formatCompactTokens(todayActive)} · 总吞吐 ${formatCompactTokens(todayGross)}`,
+    `今日总消耗 ${formatCompactTokens(todayTotal)} (输出 ${formatCompactTokens(snapshot.todayTotals.outputTokens)})`,
     todayCache > 0 ? `缓存复用 ${formatCompactTokens(todayCache)}` : `${snapshot.agents.length} Agents`
   ]
     .join(' · ')

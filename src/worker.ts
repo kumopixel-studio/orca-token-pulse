@@ -137,16 +137,16 @@ function computeDataFingerprint(
   orcaSessions: readonly OrcaHistorySessionInput[]
 ): string {
   let latestTs = 0
-  let sumAct = 0
+  let sumTot = 0
   for (const r of records) {
-    sumAct += r.activeTokens
+    sumTot += r.totalTokens
     if (r.timestampMs > latestTs) latestTs = r.timestampMs
   }
   let sumOrca = 0
   for (const s of orcaSessions) {
     sumOrca += s.totalTokens
   }
-  return `${records.length}:${sumAct}:${latestTs}:${orcaSessions.length}:${sumOrca}`
+  return `${records.length}:${sumTot}:${latestTs}:${orcaSessions.length}:${sumOrca}`
 }
 
 function isAgentEnabledInConfig(
@@ -269,7 +269,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         ) {
           const entries = (raw as StoredHistoryLedger).entries
           for (const [k, v] of Object.entries(entries)) {
-            if (v && typeof v === 'object' && typeof v.activeTokens === 'number' && v.activeTokens > 0) {
+            if (v && typeof v === 'object' && typeof v.totalTokens === 'number' && v.totalTokens > 0) {
               memoryLedger.set(k, v)
             }
           }
@@ -346,12 +346,12 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
           }
         }
 
-        if (activeTokens <= 0) continue
+        if (totalTokens <= 0) continue
 
         const prev = ledger.get(key)
         if (
           !prev ||
-          activeTokens > prev.activeTokens ||
+          totalTokens > prev.totalTokens ||
           turnCount > prev.turnCount ||
           (project && !prev.project)
         ) {
@@ -624,7 +624,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         const targetRange = activePanelRange ?? config.defaultRange
         const { snapshot } = await buildSnapshotForRange(targetRange)
         orca.panels.post('pulse.command', { commandId: 'token-pulse.showSummary' })
-        return `${formatTokPerSec(snapshot.throughput.avgOutputTokPerSec)}（中位 ${snapshot.throughput.p50OutputTokPerSec.toFixed(1)} · P95 ${snapshot.throughput.p95OutputTokPerSec.toFixed(1)}）｜ 今日实际 ${formatCompactTokens(snapshot.todayTotals.activeTokens)}（含缓存总吞吐 ${formatCompactTokens(snapshot.todayTotals.totalTokens)}）· ${formatRangeLabel(snapshot.range)}实际 ${formatCompactTokens(snapshot.totals.activeTokens)} / 总吞吐 ${formatCompactTokens(snapshot.totals.totalTokens)}（缓存复用 ${formatCompactTokens(snapshot.totals.cachedInputTokens)}）`
+        return `${formatTokPerSec(snapshot.throughput.avgOutputTokPerSec)}（中位 ${snapshot.throughput.p50OutputTokPerSec.toFixed(1)} · P95 ${snapshot.throughput.p95OutputTokPerSec.toFixed(1)}）｜ 今日总消耗 ${formatCompactTokens(snapshot.todayTotals.totalTokens)} · ${formatRangeLabel(snapshot.range)}总消耗 ${formatCompactTokens(snapshot.totals.totalTokens)}（含缓存复用 ${formatCompactTokens(snapshot.totals.cachedInputTokens)}）`
       })
     )
 
@@ -637,7 +637,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         })
         lastBroadcastFingerprint = dataset.dataFingerprint
         orca.panels.post('pulse.updated', { range: targetRange, snapshot })
-        return `已刷新全机 Agent 用量（${snapshot.scanDurationMs}ms）：${formatRangeLabel(snapshot.range)}实际消耗 ${formatCompactTokens(snapshot.totals.activeTokens)}，均值 ${snapshot.throughput.avgOutputTokPerSec.toFixed(1)} tok/s。`
+        return `已刷新全机 Agent 用量（${snapshot.scanDurationMs}ms）：${formatRangeLabel(snapshot.range)}总消耗 ${formatCompactTokens(snapshot.totals.totalTokens)}，均值 ${snapshot.throughput.avgOutputTokPerSec.toFixed(1)} tok/s。`
       })
     )
 

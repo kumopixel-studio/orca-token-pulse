@@ -418,10 +418,10 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       p95OutputTokPerSec: speed.p95,
       peakOutputTokPerSec: speed.peak,
       shareRatio:
-        totals.activeTokens > 0 ? round3(agentTotals.activeTokens / totals.activeTokens) : 0
+        totals.totalTokens > 0 ? round3(agentTotals.totalTokens / totals.totalTokens) : 0
     })
   }
-  agents.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
+  agents.sort((a, b) => b.totals.totalTokens - a.totals.totalTokens)
 
   // Per-Project breakdown
   const byProjectMap = new Map<string, UsageTurnRecord[]>()
@@ -447,10 +447,10 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       totals: projTotals,
       avgOutputTokPerSec: speed.avg,
       shareRatio:
-        totals.activeTokens > 0 ? round3(projTotals.activeTokens / totals.activeTokens) : 0
+        totals.totalTokens > 0 ? round3(projTotals.totalTokens / totals.totalTokens) : 0
     })
   }
-  projects.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
+  projects.sort((a, b) => b.totals.totalTokens - a.totals.totalTokens)
 
   // Per-Model breakdown
   const byModelMap = new Map<string, UsageTurnRecord[]>()
@@ -478,10 +478,10 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       p95OutputTokPerSec: speed.p95,
       peakOutputTokPerSec: speed.peak,
       shareRatio:
-        totals.activeTokens > 0 ? round3(modelTotals.activeTokens / totals.activeTokens) : 0
+        totals.totalTokens > 0 ? round3(modelTotals.totalTokens / totals.totalTokens) : 0
     })
   }
-  models.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
+  models.sort((a, b) => b.totals.totalTokens - a.totals.totalTokens)
 
   // Daily series
   const byDateMap = new Map<string, UsageTurnRecord[]>()
@@ -501,7 +501,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     const speed = computeWeightedOutputTokPerSec(list)
     const byAgent: Record<string, number> = {}
     for (const item of list) {
-      byAgent[item.agent] = (byAgent[item.agent] ?? 0) + item.activeTokens
+      byAgent[item.agent] = (byAgent[item.agent] ?? 0) + item.totalTokens
     }
     daily.push({
       date,
@@ -657,7 +657,7 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
     'AvgOutputTokPerSec',
     'P95OutputTokPerSec',
     'PeakOutputTokPerSec',
-    'ActiveTokens',
+    'TotalTokens',
     'OutputTokens',
     'NewInputTokens',
     'CacheWriteTokens',
@@ -679,7 +679,7 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         a.avgOutputTokPerSec,
         a.p95OutputTokPerSec,
         a.peakOutputTokPerSec,
-        a.totals.activeTokens,
+        a.totals.totalTokens,
         a.totals.outputTokens,
         a.totals.inputTokens,
         a.totals.cacheWriteTokens,
@@ -704,7 +704,7 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         p.avgOutputTokPerSec,
         0,
         0,
-        p.totals.activeTokens,
+        p.totals.totalTokens,
         p.totals.outputTokens,
         p.totals.inputTokens,
         p.totals.cacheWriteTokens,
@@ -729,7 +729,7 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         m.avgOutputTokPerSec,
         m.p95OutputTokPerSec,
         m.peakOutputTokPerSec,
-        m.totals.activeTokens,
+        m.totals.totalTokens,
         m.totals.outputTokens,
         m.totals.inputTokens,
         m.totals.cacheWriteTokens,
@@ -754,7 +754,7 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         d.avgOutputTokPerSec,
         0,
         0,
-        d.activeTokens,
+        d.totalTokens,
         d.outputTokens,
         d.inputTokens,
         d.cacheWriteTokens,

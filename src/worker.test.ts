@@ -135,6 +135,7 @@ test('worker switches ranges instantaneously from memory cache with distinct tok
       forceRescan: false
     })
     assert.equal(snapToday.range, 'today')
+    assert.equal(snapToday.totals.totalTokens, 12_000)
     assert.equal(snapToday.totals.activeTokens, 4_000)
     assert.equal(snapToday.throughput.avgOutputTokPerSec, 90)
     assert.equal(snapToday.rangeSeries.length, 1)
@@ -162,7 +163,7 @@ test('worker switches ranges instantaneously from memory cache with distinct tok
 
     const sbCalls = host.callsOf('statusBar.update')
     assert.ok(sbCalls.length >= 1)
-    assert.equal((sbCalls[0] as unknown as { text?: string })?.text, '90 tok/s · 4.0K')
+    assert.equal((sbCalls[0] as unknown as { text?: string })?.text, '90 tok/s · 12.0K')
 
     const afterDisable = await worker.request('pulse.setSourceEnabled', {
       settingKey: 'enableCodex',

@@ -370,69 +370,6 @@ body {
   color: var(--tp-green);
 }
 
-/* Side-by-side Dual Hero cards: Active vs Gross Total (incl. Cache Reuse) */
-.dual-hero {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.dual-box {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 8px 9px;
-  border-radius: 7px;
-  border: 1px solid var(--tp-hairline);
-  background: var(--tp-surface-subtle);
-  cursor: pointer;
-  text-align: left;
-  font-family: var(--tp-sans);
-  color: var(--tp-fg);
-  user-select: none;
-  transition: border-color 0.12s ease, background 0.12s ease;
-}
-
-.dual-box:hover {
-  background: var(--tp-surface-hover);
-}
-
-.dual-box.active {
-  border-color: color-mix(in srgb, var(--tp-accent-line) 58%, var(--tp-border));
-  background: color-mix(in srgb, var(--tp-accent-line) 7%, var(--tp-card));
-}
-
-.dual-box-top {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--tp-muted-fg);
-  white-space: nowrap;
-}
-
-.dual-num {
-  font-size: 21px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.12;
-  font-family: var(--tp-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.dual-sub {
-  width: 100%;
-  font-size: 10.5px;
-  color: var(--tp-muted-fg);
-  font-family: var(--tp-mono);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .meta-note {
   font-size: 11px;
   color: var(--tp-muted-fg);
