@@ -201,6 +201,14 @@ test('worker switches ranges instantaneously from memory cache with distinct tok
     )
     assert.ok(snapAllAfterCleanup.projects.some((p) => p.project === 'legacy-october'))
 
+    // 4. Verify pulse.getAllSnapshots returns all 4 pre-computed ranges in one zero-scan bundle
+    const bundleRes = await worker.request('pulse.getAllSnapshots', { forceRescan: false })
+    assert.ok(bundleRes.snapshots.today)
+    assert.ok(bundleRes.snapshots['7d'])
+    assert.ok(bundleRes.snapshots['30d'])
+    assert.ok(bundleRes.snapshots.all)
+    assert.equal(bundleRes.snapshots.all.totals.activeTokens, snapAllAfterCleanup.totals.activeTokens)
+
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {

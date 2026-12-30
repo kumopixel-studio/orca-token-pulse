@@ -236,11 +236,17 @@ export type PulseSettingsConfig = {
   customOtelJsonlDir: string
 }
 
+export type PulseSnapshotBundle = Record<TimeRangeKey, PulseSnapshot>
+
 declare module 'orca' {
   interface PluginRequests {
     'pulse.getSnapshot': {
       input: { range?: TimeRangeKey; forceRescan?: boolean } | undefined
       output: PulseSnapshot
+    }
+    'pulse.getAllSnapshots': {
+      input: { forceRescan?: boolean } | undefined
+      output: { snapshots: PulseSnapshotBundle }
     }
     'pulse.setSourceEnabled': {
       input: { settingKey: string; enabled: boolean; range?: TimeRangeKey }
@@ -256,7 +262,11 @@ declare module 'orca' {
     }
   }
   interface PluginPanelEvents {
-    'pulse.updated': { range: TimeRangeKey; snapshot: PulseSnapshot }
+    'pulse.updated': {
+      range: TimeRangeKey
+      snapshot: PulseSnapshot
+      snapshots?: PulseSnapshotBundle
+    }
     'pulse.command': { commandId: string }
   }
 }

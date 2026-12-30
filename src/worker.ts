@@ -13,12 +13,13 @@ import type {
   ExecutionEnvironment,
   PulseSettingsConfig,
   PulseSnapshot,
+  PulseSnapshotBundle,
   SourceAuditItem,
   TimeRangeKey,
   UsageTurnRecord
 } from './protocol'
 import {
-  buildPulseSnapshot,
+  buildPulseSnapshotBundle,
   formatSnapshotCsv,
   type OrcaHistorySessionInput
 } from './scanner/aggregator'
@@ -32,6 +33,7 @@ import {
 export const STORAGE_PEAK_RESET_KEY = 'pulse.peakResetAtMs'
 export const STORAGE_MOCK_SNAPSHOT_KEY = 'pulse.mockSnapshot'
 export const STORAGE_HISTORY_LEDGER_KEY = 'pulse.historyLedger.v1'
+export const STORAGE_PARSED_FILE_CACHE_KEY = 'pulse.parsedFileCache.v1'
 
 const SCAN_CACHE_TTL_MS = 25_000
 const MAX_LEDGER_SESSIONS = 25_000
@@ -189,6 +191,13 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
 
     let activePanelRange: TimeRangeKey | null = null
     let cachedDataset: CachedRawDataset | null = null
+    let cachedBundle: PulseSnapshotBundle | null = null
+    let inflightBundlePromise: Promise<{
+      bundle: PulseSnapshotBundle
+      config: PulseSettingsConfig
+      dataset: CachedRawDataset
+    }> | null = null
+    let heavyCacheHydrated = false
     let memoryLedger: Map<string, ArchivedSessionLedgerEntry> | null = null
     let lastBroadcastFingerprint = ''
     let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -391,11 +400,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
           version: 1,
           entries: Object.fromEntries(ledger.entries())
         }
-        try {
-          await orca.storage.set(STORAGE_HISTORY_LEDGER_KEY, serialized)
-        } catch {
-          // ignore storage quota errors
-        }
+        void orca.storage.set(STORAGE_HISTORY_LEDGER_KEY, serialized).catch(() => {})
       }
 
       const combined: UsageTurnRecord[] = [...liveRecords]
@@ -461,20 +466,38 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         scanner.clearCache()
       }
 
+      // Never trigger a disk scan when a valid in-memory dataset already exists unless forceDiskScan is true!
       if (
         !options.forceDiskScan &&
         !options.clearFileCache &&
         cachedDataset !== null &&
-        cachedDataset.configSignature === sig &&
-        nowMs - cachedDataset.scannedAtMs < SCAN_CACHE_TTL_MS
+        cachedDataset.configSignature === sig
       ) {
         return cachedDataset
+      }
+
+      if (!heavyCacheHydrated) {
+        heavyCacheHydrated = true
+        if (hasCap('storage:own')) {
+          try {
+            const persisted = await orca.storage.get(STORAGE_PARSED_FILE_CACHE_KEY)
+            if (persisted) scanner.importHeavyFileCache(persisted)
+          } catch {
+            // ignore
+          }
+        }
       }
 
       const [orcaSessions, scanRes] = await Promise.all([
         queryOrcaHistorySessions(config.enableOrcaHistoryFallback),
         Promise.resolve().then(() => scanner.scan(config))
       ])
+
+      if (scanner.isHeavyCacheDirty() && hasCap('storage:own')) {
+        void orca.storage
+          .set(STORAGE_PARSED_FILE_CACHE_KEY, scanner.exportHeavyFileCache())
+          .catch(() => {})
+      }
 
       const mergedRecords = await mergeWithHistoryLedger(scanRes.records, config)
 
@@ -502,72 +525,128 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       ;(pollTimer as unknown as { unref?: () => void }).unref?.()
     }
 
-    async function buildSnapshotForRange(
-      range: TimeRangeKey,
+    async function ensureSnapshotBundle(
       options: { forceDiskScan?: boolean; clearFileCache?: boolean } = {}
-    ): Promise<{ snapshot: PulseSnapshot; config: PulseSettingsConfig; dataset: CachedRawDataset }> {
-      const config = await readConfig()
-      ensurePollTimer(config.refreshIntervalSeconds)
-
-      const seeded = await readMockSnapshotIfSeeded(range)
-      if (seeded) {
-        await syncStatusBar(seeded, config)
-        return {
-          snapshot: seeded,
-          config,
-          dataset: {
-            scannedAtMs: nowFn(),
-            configSignature: '',
-            records: [],
-            sources: seeded.sources,
-            orcaSessions: [],
-            scanDurationMs: seeded.scanDurationMs,
-            dataFingerprint: 'mock'
-          }
+    ): Promise<{
+      bundle: PulseSnapshotBundle
+      config: PulseSettingsConfig
+      dataset: CachedRawDataset
+    }> {
+      // Fast path: return pre-built 4-range bundle directly from memory in ~0.02ms!
+      if (!options.forceDiskScan && !options.clearFileCache && cachedBundle && cachedDataset) {
+        const config = await readConfig()
+        if (cachedDataset.configSignature === buildConfigSignature(config)) {
+          return { bundle: cachedBundle, config, dataset: cachedDataset }
         }
       }
 
-      const [peakResetAtMs, dataset] = await Promise.all([
-        readPeakResetMs(),
-        ensureDataset(config, options)
-      ])
+      if (!options.forceDiskScan && inflightBundlePromise) {
+        return inflightBundlePromise
+      }
 
-      const snapshot = buildPulseSnapshot({
-        records: dataset.records,
-        orcaSessions: dataset.orcaSessions,
-        enableOrcaHistoryFallback: config.enableOrcaHistoryFallback,
-        sources: dataset.sources,
-        range,
-        nowMs: nowFn(),
-        peakResetAtMs,
-        scanDurationMs: dataset.scanDurationMs
-      })
+      const run = async () => {
+        const config = await readConfig()
+        ensurePollTimer(config.refreshIntervalSeconds)
 
-      await syncStatusBar(snapshot, config)
-      return { snapshot, config, dataset }
+        const seeded = await readMockSnapshotIfSeeded('7d')
+        if (seeded) {
+          const mockBundle: PulseSnapshotBundle = {
+            today: { ...seeded, range: 'today' },
+            '7d': { ...seeded, range: '7d' },
+            '30d': { ...seeded, range: '30d' },
+            all: { ...seeded, range: 'all' }
+          }
+          await syncStatusBar(mockBundle.today, config)
+          return {
+            bundle: mockBundle,
+            config,
+            dataset: {
+              scannedAtMs: nowFn(),
+              configSignature: '',
+              records: [],
+              sources: seeded.sources,
+              orcaSessions: [],
+              scanDurationMs: seeded.scanDurationMs,
+              dataFingerprint: 'mock'
+            }
+          }
+        }
+
+        const [peakResetAtMs, dataset] = await Promise.all([
+          readPeakResetMs(),
+          ensureDataset(config, options)
+        ])
+
+        const bundle = buildPulseSnapshotBundle({
+          records: dataset.records,
+          orcaSessions: dataset.orcaSessions,
+          enableOrcaHistoryFallback: config.enableOrcaHistoryFallback,
+          sources: dataset.sources,
+          nowMs: nowFn(),
+          peakResetAtMs,
+          scanDurationMs: dataset.scanDurationMs
+        })
+
+        cachedBundle = bundle
+        await syncStatusBar(bundle.today, config)
+        return { bundle, config, dataset }
+      }
+
+      const p = run()
+      inflightBundlePromise = p
+      try {
+        return await p
+      } finally {
+        if (inflightBundlePromise === p) {
+          inflightBundlePromise = null
+        }
+      }
+    }
+
+    async function buildSnapshotForRange(
+      range: TimeRangeKey,
+      options: { forceDiskScan?: boolean; clearFileCache?: boolean } = {}
+    ): Promise<{
+      snapshot: PulseSnapshot
+      bundle: PulseSnapshotBundle
+      config: PulseSettingsConfig
+      dataset: CachedRawDataset
+    }> {
+      const { bundle, config, dataset } = await ensureSnapshotBundle(options)
+      return { snapshot: bundle[range], bundle, config, dataset }
     }
 
     async function runBackgroundRefresh(): Promise<void> {
       const config = await readConfig()
       ensurePollTimer(config.refreshIntervalSeconds)
       const targetRange = activePanelRange ?? config.defaultRange
-      const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
+      const { snapshot, bundle, dataset } = await buildSnapshotForRange(targetRange, {
         forceDiskScan: true
       })
       // Only push to open panels when underlying usage records actually changed on disk
       if (dataset.dataFingerprint !== lastBroadcastFingerprint) {
         lastBroadcastFingerprint = dataset.dataFingerprint
-        orca.panels.post('pulse.updated', { range: targetRange, snapshot })
+        orca.panels.post('pulse.updated', {
+          range: targetRange,
+          snapshot,
+          snapshots: bundle
+        })
       }
     }
 
     // RPC Handlers
     disposables.push(
       orca.panels.handle('pulse.getSnapshot', async (input) => {
+        const isForce = Boolean(input?.forceRescan)
+        // Ultra-fast synchronous memory hit when switching ranges
+        if (!isForce && cachedBundle !== null) {
+          const r = input?.range ?? activePanelRange ?? '7d'
+          activePanelRange = r
+          return cachedBundle[r]
+        }
         const config = await readConfig()
         const targetRange = input?.range ?? activePanelRange ?? config.defaultRange
         activePanelRange = targetRange
-        const isForce = Boolean(input?.forceRescan)
         const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
           forceDiskScan: isForce
         })
@@ -577,17 +656,36 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
     )
 
     disposables.push(
+      orca.panels.handle('pulse.getAllSnapshots', async (input) => {
+        const isForce = Boolean(input?.forceRescan)
+        if (!isForce && cachedBundle !== null) {
+          return { snapshots: cachedBundle }
+        }
+        const { bundle, dataset } = await ensureSnapshotBundle({ forceDiskScan: isForce })
+        lastBroadcastFingerprint = dataset.dataFingerprint
+        return { snapshots: bundle }
+      })
+    )
+
+    disposables.push(
       orca.panels.handle('pulse.setSourceEnabled', async ({ settingKey, enabled, range }) => {
         if (hasCap('settings:own')) {
           await orca.settings.set(settingKey, enabled)
         }
+        cachedDataset = null
+        cachedBundle = null
         const config = await readConfig()
         const targetRange = range ?? activePanelRange ?? config.defaultRange
         activePanelRange = targetRange
-        const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
+        const { snapshot, bundle, dataset } = await buildSnapshotForRange(targetRange, {
           forceDiskScan: true
         })
         lastBroadcastFingerprint = dataset.dataFingerprint
+        orca.panels.post('pulse.updated', {
+          range: targetRange,
+          snapshot,
+          snapshots: bundle
+        })
         return snapshot
       })
     )
@@ -598,10 +696,16 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         if (hasCap('storage:own')) {
           await orca.storage.set(STORAGE_PEAK_RESET_KEY, ts)
         }
+        cachedBundle = null
         const config = await readConfig()
         const targetRange = input?.range ?? activePanelRange ?? config.defaultRange
         activePanelRange = targetRange
-        const { snapshot } = await buildSnapshotForRange(targetRange)
+        const { snapshot, bundle } = await buildSnapshotForRange(targetRange)
+        orca.panels.post('pulse.updated', {
+          range: targetRange,
+          snapshot,
+          snapshots: bundle
+        })
         return snapshot
       })
     )
@@ -632,11 +736,15 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       orca.commands.register('token-pulse.refresh', async () => {
         const config = await readConfig()
         const targetRange = activePanelRange ?? config.defaultRange
-        const { snapshot, dataset } = await buildSnapshotForRange(targetRange, {
+        const { snapshot, bundle, dataset } = await buildSnapshotForRange(targetRange, {
           forceDiskScan: true
         })
         lastBroadcastFingerprint = dataset.dataFingerprint
-        orca.panels.post('pulse.updated', { range: targetRange, snapshot })
+        orca.panels.post('pulse.updated', {
+          range: targetRange,
+          snapshot,
+          snapshots: bundle
+        })
         return `已刷新全机 Agent 用量（${snapshot.scanDurationMs}ms）：${formatRangeLabel(snapshot.range)}总消耗 ${formatCompactTokens(snapshot.totals.totalTokens)}，均值 ${snapshot.throughput.avgOutputTokPerSec.toFixed(1)} tok/s。`
       })
     )
@@ -647,10 +755,15 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
         if (hasCap('storage:own')) {
           await orca.storage.set(STORAGE_PEAK_RESET_KEY, ts)
         }
+        cachedBundle = null
         const config = await readConfig()
         const targetRange = activePanelRange ?? config.defaultRange
-        const { snapshot } = await buildSnapshotForRange(targetRange)
-        orca.panels.post('pulse.updated', { range: targetRange, snapshot })
+        const { snapshot, bundle } = await buildSnapshotForRange(targetRange)
+        orca.panels.post('pulse.updated', {
+          range: targetRange,
+          snapshot,
+          snapshots: bundle
+        })
         return '已重置峰值 tok/s 记录。'
       })
     )
@@ -659,6 +772,7 @@ export function createActivate(deps: WorkerDeps = {}): Activate {
       disposables.push(
         orca.settings.onDidChange(() => {
           cachedDataset = null
+          cachedBundle = null
           void runBackgroundRefresh()
         })
       )

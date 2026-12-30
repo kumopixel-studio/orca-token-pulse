@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "token-pulse",
   "name": "Token Pulse",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "统计全机 AI Agent 生成速率（tok/s）、总消耗 Token（含缓存复用明细）、项目归属、上下文深度及全周期本地账本：只读本地元数据、零网络请求。",
   "license": "MIT",
   "icon": "assets/icon.png",

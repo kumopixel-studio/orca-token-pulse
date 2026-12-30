@@ -158,8 +158,11 @@
     toastTimer = setTimeout(() => t.classList.add('hidden'), 2200)
   }
 
+  let prefsTimer = null
   function saveUiPrefs() {
-    if (typeof orca !== 'undefined' && orca.storage) {
+    if (typeof orca === 'undefined' || !orca.storage) return
+    if (prefsTimer) clearTimeout(prefsTimer)
+    prefsTimer = setTimeout(() => {
       void orca.storage
         .set('pulse.uiPrefs', {
           range: state.range,
@@ -167,7 +170,16 @@
           modelSort: state.modelSort
         })
         .catch(() => {})
-    }
+    }, 300)
+  }
+
+  let bundleSaveTimer = null
+  function scheduleSaveCachedBundle() {
+    if (typeof orca === 'undefined' || !orca.storage) return
+    if (bundleSaveTimer) clearTimeout(bundleSaveTimer)
+    bundleSaveTimer = setTimeout(() => {
+      void orca.storage.set('pulse.cachedBundle.v1', state.cacheByRange).catch(() => {})
+    }, 600)
   }
 
   function syncTopBarActiveClass() {
@@ -1207,41 +1219,57 @@
     }
   }
 
-  async function requestRangeSnapshot(targetRange, forceRescan) {
+  async function requestAllSnapshots(forceRescan) {
     if (typeof orca === 'undefined' || !orca.plugin) return
     const seq = ++state.requestSeq
     const refreshBtn = document.getElementById('btn-refresh')
     if (forceRescan && refreshBtn) refreshBtn.classList.add('spinning')
 
-    if (forceRescan) {
-      state.cacheByRange = {}
-    }
-
     try {
-      const snap = await orca.plugin.request('pulse.getSnapshot', {
-        range: targetRange,
-        forceRescan: Boolean(forceRescan)
-      })
-      if (seq !== state.requestSeq || targetRange !== state.range) {
-        return
-      }
-      if (snap) {
-        const prevSig = snapshotSignature(state.snapshot)
-        state.cacheByRange[targetRange] = snap
-        state.snapshot = snap
-        state.loading = false
-        if (typeof orca !== 'undefined' && orca.storage) {
-          void orca.storage.set('pulse.cachedUiSnap.' + targetRange, snap).catch(() => {})
+      let bundle = null
+      try {
+        const res = await orca.plugin.request('pulse.getAllSnapshots', {
+          forceRescan: Boolean(forceRescan)
+        })
+        if (res && res.snapshots) {
+          bundle = res.snapshots
+        } else if (res && res.totals) {
+          // Fallback for standalone preview mocks that return a single snapshot
+          bundle = {
+            today: res,
+            '7d': res,
+            '30d': res,
+            all: res
+          }
         }
-        if (forceRescan) {
-          state.selectedDayIdx = -1
-          state.selectedHourIdx = -1
-          render()
-          showToast(`已刷新（${snap.scanDurationMs}ms）`)
-        } else if (snapshotSignature(snap) !== prevSig) {
-          state.selectedDayIdx = -1
-          state.selectedHourIdx = -1
-          render()
+      } catch {
+        const single = await orca.plugin.request('pulse.getSnapshot', {
+          range: state.range,
+          forceRescan: Boolean(forceRescan)
+        })
+        if (single) bundle = { [state.range]: single }
+      }
+
+      if (seq !== state.requestSeq) return
+
+      if (bundle) {
+        const prevSig = snapshotSignature(state.snapshot)
+        Object.assign(state.cacheByRange, bundle)
+        const nextSnap = state.cacheByRange[state.range]
+        if (nextSnap) {
+          state.snapshot = nextSnap
+          state.loading = false
+          scheduleSaveCachedBundle()
+          if (forceRescan) {
+            state.selectedDayIdx = -1
+            state.selectedHourIdx = -1
+            render()
+            showToast(`已刷新（${nextSnap.scanDurationMs}ms）`)
+          } else if (snapshotSignature(nextSnap) !== prevSig) {
+            state.selectedDayIdx = -1
+            state.selectedHourIdx = -1
+            render()
+          }
         }
       }
     } catch (err) {
@@ -1265,30 +1293,34 @@
     state.selectedHourIdx = -1
     saveUiPrefs()
 
+    // Pure in-memory 0ms switch when pre-computed bundle is available!
     if (state.cacheByRange[nextRange]) {
       state.snapshot = state.cacheByRange[nextRange]
       render()
-    } else {
-      syncTopBarActiveClass()
+      return
     }
-    void requestRangeSnapshot(nextRange, false)
+
+    syncTopBarActiveClass()
+    void requestAllSnapshots(false)
   }
 
   async function toggleSource(settingKey, enabled) {
     if (typeof orca === 'undefined' || !orca.plugin) return
     const seq = ++state.requestSeq
     const targetRange = state.range
-    state.cacheByRange = {}
     try {
       const snap = await orca.plugin.request('pulse.setSourceEnabled', {
         settingKey,
         enabled,
         range: targetRange
       })
-      if (seq === state.requestSeq && snap && targetRange === state.range) {
+      if (seq === state.requestSeq && snap) {
         state.cacheByRange[targetRange] = snap
-        state.snapshot = snap
-        render()
+        if (targetRange === state.range) {
+          state.snapshot = snap
+          render()
+        }
+        void requestAllSnapshots(false)
       }
     } catch (err) {
       showToast('切换失败：' + (err && err.message ? err.message : String(err)))
@@ -1299,14 +1331,16 @@
     if (typeof orca === 'undefined' || !orca.plugin) return
     const seq = ++state.requestSeq
     const targetRange = state.range
-    state.cacheByRange = {}
     try {
       const snap = await orca.plugin.request('pulse.resetPeak', { range: targetRange })
-      if (seq === state.requestSeq && snap && targetRange === state.range) {
+      if (seq === state.requestSeq && snap) {
         state.cacheByRange[targetRange] = snap
-        state.snapshot = snap
-        render()
+        if (targetRange === state.range) {
+          state.snapshot = snap
+          render()
+        }
         showToast('已重置峰值记录')
+        void requestAllSnapshots(false)
       }
     } catch {
       // ignore
@@ -1344,7 +1378,7 @@
 
     const refreshBtn = document.getElementById('btn-refresh')
     if (refreshBtn) {
-      refreshBtn.addEventListener('click', () => void requestRangeSnapshot(state.range, true))
+      refreshBtn.addEventListener('click', () => void requestAllSnapshots(true))
     }
 
     const exportBtn = document.getElementById('btn-export')
@@ -1365,7 +1399,10 @@
 
     if (orca.storage) {
       try {
-        const prefs = await orca.storage.get('pulse.uiPrefs')
+        const [prefs, warmBundle] = await Promise.all([
+          orca.storage.get('pulse.uiPrefs'),
+          orca.storage.get('pulse.cachedBundle.v1')
+        ])
         if (prefs && typeof prefs === 'object' && !state.userTouchedBeforePrefs) {
           if (
             prefs.range === 'today' ||
@@ -1388,11 +1425,12 @@
             state.modelSort = prefs.modelSort
           }
         }
-        const warmSnap = await orca.storage.get('pulse.cachedUiSnap.' + state.range)
-        if (warmSnap && typeof warmSnap === 'object' && warmSnap.totals && !state.snapshot) {
-          state.snapshot = warmSnap
-          state.cacheByRange[state.range] = warmSnap
-          state.loading = false
+        if (warmBundle && typeof warmBundle === 'object') {
+          Object.assign(state.cacheByRange, warmBundle)
+          if (state.cacheByRange[state.range] && !state.snapshot) {
+            state.snapshot = state.cacheByRange[state.range]
+            state.loading = false
+          }
         }
       } catch {
         // ignore
@@ -1401,14 +1439,19 @@
 
     orca.on('theme', () => render())
     orca.plugin.on('pulse.updated', (payload) => {
-      if (!payload || !payload.snapshot) return
-      const snap = payload.snapshot
-      state.cacheByRange = { [snap.range]: snap }
-      if (snap.range === state.range) {
+      if (!payload) return
+      if (payload.snapshots) {
+        Object.assign(state.cacheByRange, payload.snapshots)
+      } else if (payload.snapshot) {
+        state.cacheByRange[payload.snapshot.range] = payload.snapshot
+      }
+      const nextSnap = state.cacheByRange[state.range]
+      if (nextSnap) {
         const prevSig = snapshotSignature(state.snapshot)
-        state.snapshot = snap
+        state.snapshot = nextSnap
         state.loading = false
-        if (snapshotSignature(snap) !== prevSig) {
+        scheduleSaveCachedBundle()
+        if (snapshotSignature(nextSnap) !== prevSig) {
           render()
         }
       }
@@ -1421,7 +1464,7 @@
     })
 
     render()
-    await requestRangeSnapshot(state.range, false)
+    await requestAllSnapshots(false)
   }
 
   void boot()

@@ -8,6 +8,7 @@ import type {
   ModelBreakdownRow,
   ProjectBreakdownRow,
   PulseSnapshot,
+  PulseSnapshotBundle,
   PulseThroughputMetrics,
   RangeSeriesPoint,
   SessionSummaryRow,
@@ -53,17 +54,28 @@ function round3(val: number): number {
   return Math.round(val * 1000) / 1000
 }
 
+const uuidMemo = new Map<string, string | null>()
 function extractUuid(text: string): string | null {
+  let cached = uuidMemo.get(text)
+  if (cached !== undefined) return cached
   const m = UUID_REGEX.exec(text)
-  return m ? m[0].toLowerCase() : null
+  cached = m ? m[0].toLowerCase() : null
+  if (uuidMemo.size < 20_000) uuidMemo.set(text, cached)
+  return cached
 }
 
-function localDateKey(timestampMs: number): string {
+const quarterHourDateCache = new Map<number, { dateKey: string; hour: number }>()
+function getLocalDateAndHour(timestampMs: number): { dateKey: string; hour: number } {
+  const bucket = Math.floor(timestampMs / 900_000)
+  let hit = quarterHourDateCache.get(bucket)
+  if (hit !== undefined) return hit
   const d = new Date(timestampMs)
   const y = d.getFullYear()
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
+  hit = { dateKey: `${y}-${m}-${day}`, hour: d.getHours() }
+  if (quarterHourDateCache.size < 30_000) quarterHourDateCache.set(bucket, hit)
+  return hit
 }
 
 function shortTimeLabel(timestampMs: number, includeDate: boolean): string {
@@ -126,8 +138,8 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
       subagentTotalTokens += r.totalTokens
     }
 
-    if (r.source === 'archived-ledger') {
-      const peakCtx = r.archivedMaxContextTokens ?? 0
+    if (r.archivedMaxContextTokens !== undefined) {
+      const peakCtx = r.archivedMaxContextTokens
       if (peakCtx > 0) {
         contextTurnCount += recTurns
         if (peakCtx > maxContextTokens) maxContextTokens = peakCtx
@@ -191,6 +203,22 @@ function extractTimedSamples(records: readonly UsageTurnRecord[]): TimedTurnSamp
     })
   }
   return samples
+}
+
+/** Fast zero-allocation weighted average output tok/s when p95/peak are not needed. */
+function computeAvgOnlyOutputTokPerSec(records: readonly UsageTurnRecord[]): number {
+  let sumOut = 0
+  let sumSec = 0
+  for (const r of records) {
+    if (r.durationMs === null || r.durationMs < 150 || r.outputTokens <= 0) continue
+    const durationSec = r.durationMs / 1000
+    const outRate = r.outputTokens / durationSec
+    if (outRate > 0 && outRate <= MAX_PLAUSIBLE_OUTPUT_TOK_PER_SEC) {
+      sumOut += r.outputTokens
+      sumSec += durationSec
+    }
+  }
+  return sumSec > 0 ? round1(sumOut / sumSec) : 0
 }
 
 function computeWeightedOutputTokPerSec(records: readonly UsageTurnRecord[]): {
@@ -264,26 +292,40 @@ function buildRangeSeries(
   return points
 }
 
-export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
-  const {
-    records: localRecords,
-    orcaSessions,
-    enableOrcaHistoryFallback,
-    sources,
-    range,
-    nowMs,
-    peakResetAtMs,
-    scanDurationMs
-  } = params
+function lowerBoundTimestamp(records: readonly UsageTurnRecord[], minTs: number): number {
+  if (minTs <= 0) return 0
+  let lo = 0
+  let hi = records.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (records[mid]!.timestampMs < minTs) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+function prepareMergedSortedRecords(params: {
+  records: readonly UsageTurnRecord[]
+  orcaSessions: readonly OrcaHistorySessionInput[]
+  enableOrcaHistoryFallback: boolean
+  sources: readonly SourceAuditItem[]
+  nowMs: number
+}): {
+  sortedRecords: UsageTurnRecord[]
+  enrichedSources: SourceAuditItem[]
+  todayTotals: TokenTotals
+} {
+  const { records: localRecords, orcaSessions, enableOrcaHistoryFallback, sources, nowMs } = params
 
   const knownSessionKeys = new Set<string>()
   for (const r of localRecords) {
-    knownSessionKeys.add(r.sessionId.toLowerCase())
-    const uuid = extractUuid(r.sessionId)
+    const low = r.sessionId.toLowerCase()
+    knownSessionKeys.add(low)
+    const uuid = extractUuid(low)
     if (uuid) knownSessionKeys.add(uuid)
   }
 
-  const mergedRecords: UsageTurnRecord[] = [...localRecords]
+  const mergedRecords: UsageTurnRecord[] = localRecords.slice()
   let orcaFallbackAdded = 0
 
   for (const os of orcaSessions) {
@@ -322,6 +364,8 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     })
   }
 
+  mergedRecords.sort((a, b) => a.timestampMs - b.timestampMs)
+
   const enrichedSources: SourceAuditItem[] = sources.map((s) =>
     s.id === 'orca-history'
       ? {
@@ -333,21 +377,44 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       : s
   )
 
-  const rangeStartMs = getRangeStartMs(range, nowMs)
   const todayStartMs = getRangeStartMs('today', nowMs)
+  const todayIdx = lowerBoundTimestamp(mergedRecords, todayStartMs)
+  const todayTotals = computeTotals(
+    todayIdx === 0 ? mergedRecords : mergedRecords.slice(todayIdx)
+  )
 
-  const rangeRecords = mergedRecords.filter((r) => r.timestampMs >= rangeStartMs)
-  const todayRecords = mergedRecords.filter((r) => r.timestampMs >= todayStartMs)
+  return { sortedRecords: mergedRecords, enrichedSources, todayTotals }
+}
 
-  let earliestTimestampMs: number | null = null
-  for (const r of rangeRecords) {
-    if (r.timestampMs > 0 && (earliestTimestampMs === null || r.timestampMs < earliestTimestampMs)) {
-      earliestTimestampMs = r.timestampMs
-    }
-  }
+function buildSnapshotFromSorted(params: {
+  sortedRecords: readonly UsageTurnRecord[]
+  enrichedSources: SourceAuditItem[]
+  todayTotals: TokenTotals
+  range: TimeRangeKey
+  nowMs: number
+  peakResetAtMs: number
+  scanDurationMs: number
+}): PulseSnapshot {
+  const {
+    sortedRecords,
+    enrichedSources,
+    todayTotals,
+    range,
+    nowMs,
+    peakResetAtMs,
+    scanDurationMs
+  } = params
 
-  const totals = computeTotals(rangeRecords)
-  const todayTotals = computeTotals(todayRecords)
+  const rangeStartMs = getRangeStartMs(range, nowMs)
+  const startIdx = lowerBoundTimestamp(sortedRecords, rangeStartMs)
+  const rangeRecords = startIdx === 0 ? sortedRecords : sortedRecords.slice(startIdx)
+
+  const earliestTimestampMs =
+    rangeRecords.length > 0 && rangeRecords[0]!.timestampMs > 0
+      ? rangeRecords[0]!.timestampMs
+      : null
+
+  const totals = range === 'today' ? todayTotals : computeTotals(rangeRecords)
 
   const rangeSamples = extractTimedSamples(rangeRecords)
   let sumOut = 0
@@ -355,17 +422,21 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   let sumSec = 0
   let decodeOut = 0
   let decodeSec = 0
+  let timedTurnCount = 0
+  let peakRate = 0
   const rates: number[] = []
-  const peakCandidates: number[] = []
   const ttfts: number[] = []
 
   for (const s of rangeSamples) {
+    const recTurns =
+      s.record.archivedTurnCount && s.record.archivedTurnCount > 0 ? s.record.archivedTurnCount : 1
+    timedTurnCount += recTurns
     sumOut += s.record.outputTokens
     sumTotal += s.record.totalTokens
     sumSec += s.durationSec
     rates.push(s.outputTokPerSec)
     if (peakResetAtMs <= 0 || s.record.timestampMs >= peakResetAtMs) {
-      peakCandidates.push(s.outputTokPerSec)
+      if (s.outputTokPerSec > peakRate) peakRate = s.outputTokPerSec
     }
     if (s.record.decodeDurationMs !== null && s.record.decodeDurationMs >= 100) {
       const decRate = s.record.outputTokens / (s.record.decodeDurationMs / 1000)
@@ -379,7 +450,6 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     }
   }
   rates.sort((a, b) => a - b)
-  peakCandidates.sort((a, b) => a - b)
   ttfts.sort((a, b) => a - b)
 
   const throughput: PulseThroughputMetrics = {
@@ -387,12 +457,10 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     avgDecodeTokPerSec: decodeSec > 0 ? round1(decodeOut / decodeSec) : null,
     p50OutputTokPerSec: round1(percentile(rates, 0.5)),
     p95OutputTokPerSec: round1(percentile(rates, 0.95)),
-    peakOutputTokPerSec: round1(
-      peakCandidates.length > 0 ? peakCandidates[peakCandidates.length - 1]! : 0
-    ),
+    peakOutputTokPerSec: round1(peakRate),
     avgTotalTokPerSec: sumSec > 0 ? round1(sumTotal / sumSec) : 0,
     medianTtftMs: ttfts.length > 0 ? Math.round(percentile(ttfts, 0.5)) : null,
-    timedTurnCount: rangeSamples.length
+    timedTurnCount
   }
 
   // Per-Agent breakdown
@@ -438,14 +506,14 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   const projects: ProjectBreakdownRow[] = []
   for (const [project, list] of byProjectMap.entries()) {
     const projTotals = computeTotals(list)
-    const speed = computeWeightedOutputTokPerSec(list)
+    const avgSpeed = computeAvgOnlyOutputTokPerSec(list)
     const agentSet = new Set<string>()
     for (const item of list) agentSet.add(item.agentLabel)
     projects.push({
       project,
       agents: [...agentSet],
       totals: projTotals,
-      avgOutputTokPerSec: speed.avg,
+      avgOutputTokPerSec: avgSpeed,
       shareRatio:
         totals.totalTokens > 0 ? round3(projTotals.totalTokens / totals.totalTokens) : 0
     })
@@ -483,22 +551,40 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   }
   models.sort((a, b) => b.totals.totalTokens - a.totals.totalTokens)
 
-  // Daily series
+  // Daily series & 24-hour local rhythm buckets (single pass with cached local date/hour!)
+  const hourly: HourlyBucket[] = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    activeTokens: 0,
+    totalTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    turnCount: 0
+  }))
+
   const byDateMap = new Map<string, UsageTurnRecord[]>()
   for (const r of rangeRecords) {
-    const dKey = localDateKey(r.timestampMs)
+    const { dateKey: dKey, hour: hr } = getLocalDateAndHour(r.timestampMs)
     let arr = byDateMap.get(dKey)
     if (!arr) {
       arr = []
       byDateMap.set(dKey, arr)
     }
     arr.push(r)
+
+    const bucket = hourly[hr]
+    if (bucket) {
+      bucket.activeTokens += r.activeTokens
+      bucket.totalTokens += r.totalTokens
+      bucket.cachedInputTokens += r.cachedInputTokens
+      bucket.outputTokens += r.outputTokens
+      bucket.turnCount += r.archivedTurnCount && r.archivedTurnCount > 0 ? r.archivedTurnCount : 1
+    }
   }
 
   const daily: DailyPoint[] = []
   for (const [date, list] of byDateMap.entries()) {
     const dTotals = computeTotals(list)
-    const speed = computeWeightedOutputTokPerSec(list)
+    const avgSpeed = computeAvgOnlyOutputTokPerSec(list)
     const byAgent: Record<string, number> = {}
     for (const item of list) {
       byAgent[item.agent] = (byAgent[item.agent] ?? 0) + item.totalTokens
@@ -511,46 +597,25 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       inputTokens: dTotals.inputTokens,
       cachedInputTokens: dTotals.cachedInputTokens,
       cacheWriteTokens: dTotals.cacheWriteTokens,
-      avgOutputTokPerSec: speed.avg,
+      avgOutputTokPerSec: avgSpeed,
       turnCount: dTotals.turnCount,
       byAgent
     })
   }
   daily.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
 
-  // 24-hour local rhythm buckets (0..23)
-  const hourly: HourlyBucket[] = Array.from({ length: 24 }, (_, hour) => ({
-    hour,
-    activeTokens: 0,
-    totalTokens: 0,
-    cachedInputTokens: 0,
-    outputTokens: 0,
-    turnCount: 0
-  }))
-  for (const r of rangeRecords) {
-    const hr = new Date(r.timestampMs).getHours()
-    const bucket = hourly[hr]
-    if (bucket) {
-      bucket.activeTokens += r.activeTokens
-      bucket.totalTokens += r.totalTokens
-      bucket.cachedInputTokens += r.cachedInputTokens
-      bucket.outputTokens += r.outputTokens
-      bucket.turnCount += r.archivedTurnCount && r.archivedTurnCount > 0 ? r.archivedTurnCount : 1
-    }
-  }
-
   const environments: EnvironmentBreakdownRow[] = (['local', 'wsl'] as const)
     .map((env) => {
       const list = rangeRecords.filter((r) => r.environment === env)
       const envTotals = computeTotals(list)
-      const speed = computeWeightedOutputTokPerSec(list)
+      const avgSpeed = computeAvgOnlyOutputTokPerSec(list)
       return {
         environment: env,
         label: env === 'local' ? '本机原生' : 'WSL 子系统',
         activeTokens: envTotals.activeTokens,
         totalTokens: envTotals.totalTokens,
         outputTokens: envTotals.outputTokens,
-        avgOutputTokPerSec: speed.avg,
+        avgOutputTokPerSec: avgSpeed,
         sessionCount: envTotals.sessionCount,
         turnCount: envTotals.turnCount
       }
@@ -587,8 +652,8 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       totalTokens += item.totalTokens
       outputTokens += item.outputTokens
       cachedInputTokens += item.cachedInputTokens
-      if (item.source === 'archived-ledger') {
-        const peakCtx = item.archivedMaxContextTokens ?? 0
+      if (item.archivedMaxContextTokens !== undefined) {
+        const peakCtx = item.archivedMaxContextTokens
         if (peakCtx > maxContextTokens) maxContextTokens = peakCtx
       } else if (item.source !== 'orca-history') {
         const ctx = item.inputTokens + item.cachedInputTokens + item.cacheWriteTokens
@@ -600,7 +665,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
         latestModel = item.model
       }
     }
-    const speed = computeWeightedOutputTokPerSec(list)
+    const avgSpeed = computeAvgOnlyOutputTokPerSec(list)
     recentSessions.push({
       key: sKey,
       sessionId: first.sessionId,
@@ -617,7 +682,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       outputTokens,
       cachedInputTokens,
       maxContextTokens,
-      avgOutputTokPerSec: speed.avg
+      avgOutputTokPerSec: avgSpeed
     })
   }
   recentSessions.sort((a, b) => b.updatedAtMs - a.updatedAtMs)
@@ -633,14 +698,47 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     todayTotals,
     throughput,
     agents,
-    projects: projects.slice(0, 40),
-    models: models.slice(0, 50),
+    projects: projects.slice(0, 30),
+    models: models.slice(0, 35),
     daily,
     hourly,
     environments,
-    recentSessions: recentSessions.slice(0, 80),
+    recentSessions: recentSessions.slice(0, 50),
     rangeSeries,
     sources: enrichedSources
+  }
+}
+
+export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
+  const prep = prepareMergedSortedRecords(params)
+  return buildSnapshotFromSorted({
+    sortedRecords: prep.sortedRecords,
+    enrichedSources: prep.enrichedSources,
+    todayTotals: prep.todayTotals,
+    range: params.range,
+    nowMs: params.nowMs,
+    peakResetAtMs: params.peakResetAtMs,
+    scanDurationMs: params.scanDurationMs
+  })
+}
+
+export function buildPulseSnapshotBundle(
+  params: Omit<BuildSnapshotParams, 'range'>
+): PulseSnapshotBundle {
+  const prep = prepareMergedSortedRecords(params)
+  const common = {
+    sortedRecords: prep.sortedRecords,
+    enrichedSources: prep.enrichedSources,
+    todayTotals: prep.todayTotals,
+    nowMs: params.nowMs,
+    peakResetAtMs: params.peakResetAtMs,
+    scanDurationMs: params.scanDurationMs
+  }
+  return {
+    today: buildSnapshotFromSorted({ ...common, range: 'today' }),
+    '7d': buildSnapshotFromSorted({ ...common, range: '7d' }),
+    '30d': buildSnapshotFromSorted({ ...common, range: '30d' }),
+    all: buildSnapshotFromSorted({ ...common, range: 'all' })
   }
 }
 
