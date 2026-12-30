@@ -1,11 +1,12 @@
-// Pure multi-agent token & tok/s aggregation, deduplication, and CSV export.
-// Strictly range-consistent: every metric and chart series reflects the selected TimeRangeKey.
+// Pure multi-agent token & tok/s aggregation, project attribution, context depth, 24h rhythm, and CSV export.
 
 import type {
   AgentBreakdownRow,
   DailyPoint,
   EnvironmentBreakdownRow,
+  HourlyBucket,
   ModelBreakdownRow,
+  ProjectBreakdownRow,
   PulseSnapshot,
   PulseThroughputMetrics,
   RangeSeriesPoint,
@@ -102,7 +103,10 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
   let outputTokens = 0
   let reasoningTokens = 0
   let activeTokens = 0
+  let subagentActiveTokens = 0
   let totalTokens = 0
+  let maxContextTokens = 0
+  let contextTurnCount = 0
   const sessions = new Set<string>()
 
   for (const r of records) {
@@ -112,12 +116,22 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
     outputTokens += r.outputTokens
     reasoningTokens += r.reasoningTokens
     activeTokens += r.activeTokens
+    if (r.isSubagent) subagentActiveTokens += r.activeTokens
     totalTokens += r.totalTokens
+
+    const turnContext = r.inputTokens + r.cachedInputTokens + r.cacheWriteTokens
+    if (turnContext > 0 && r.source !== 'orca-history') {
+      contextTurnCount++
+      if (turnContext > maxContextTokens) maxContextTokens = turnContext
+    }
+
     sessions.add(`${r.agent}:${r.sessionId}`)
   }
 
   const promptPool = inputTokens + cachedInputTokens + cacheWriteTokens
   const cacheHitRate = promptPool > 0 ? round3(cachedInputTokens / promptPool) : 0
+  const reasoningShare = outputTokens > 0 ? round3(Math.min(1, reasoningTokens / outputTokens)) : 0
+  const avgContextTokens = contextTurnCount > 0 ? Math.round(promptPool / contextTurnCount) : 0
 
   return {
     inputTokens,
@@ -125,9 +139,13 @@ function computeTotals(records: readonly UsageTurnRecord[]): TokenTotals {
     cacheWriteTokens,
     outputTokens,
     reasoningTokens,
+    reasoningShare,
     activeTokens,
+    subagentActiveTokens,
     totalTokens,
     cacheHitRate,
+    avgContextTokens,
+    maxContextTokens,
     turnCount: records.length,
     sessionCount: sessions.size
   }
@@ -201,7 +219,6 @@ function buildRangeSeries(
     }))
   }
 
-  // Bucket evenly across the range's turns so 7d / 30d / all reflect the whole window
   const points: RangeSeriesPoint[] = []
   const bucketSize = sorted.length / MAX_CHART_POINTS
   for (let b = 0; b < MAX_CHART_POINTS; b++) {
@@ -272,6 +289,8 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       source: 'orca-history',
       environment: isWsl ? 'wsl' : 'local',
       sessionId: os.sessionId,
+      project: null,
+      isSubagent: false,
       model: agent,
       timestampMs: os.updatedAt || os.createdAt || nowMs,
       durationMs: null,
@@ -381,6 +400,35 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   }
   agents.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
 
+  // Per-Project breakdown
+  const byProjectMap = new Map<string, UsageTurnRecord[]>()
+  for (const r of rangeRecords) {
+    if (!r.project) continue
+    let arr = byProjectMap.get(r.project)
+    if (!arr) {
+      arr = []
+      byProjectMap.set(r.project, arr)
+    }
+    arr.push(r)
+  }
+
+  const projects: ProjectBreakdownRow[] = []
+  for (const [project, list] of byProjectMap.entries()) {
+    const projTotals = computeTotals(list)
+    const speed = computeWeightedOutputTokPerSec(list)
+    const agentSet = new Set<string>()
+    for (const item of list) agentSet.add(item.agentLabel)
+    projects.push({
+      project,
+      agents: [...agentSet],
+      totals: projTotals,
+      avgOutputTokPerSec: speed.avg,
+      shareRatio:
+        totals.activeTokens > 0 ? round3(projTotals.activeTokens / totals.activeTokens) : 0
+    })
+  }
+  projects.sort((a, b) => b.totals.activeTokens - a.totals.activeTokens)
+
   // Per-Model breakdown
   const byModelMap = new Map<string, UsageTurnRecord[]>()
   for (const r of rangeRecords) {
@@ -447,6 +495,23 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
   }
   daily.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
 
+  // 24-hour local rhythm buckets (0..23)
+  const hourly: HourlyBucket[] = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    activeTokens: 0,
+    outputTokens: 0,
+    turnCount: 0
+  }))
+  for (const r of rangeRecords) {
+    const hr = new Date(r.timestampMs).getHours()
+    const bucket = hourly[hr]
+    if (bucket) {
+      bucket.activeTokens += r.activeTokens
+      bucket.outputTokens += r.outputTokens
+      bucket.turnCount += 1
+    }
+  }
+
   const environments: EnvironmentBreakdownRow[] = (['local', 'wsl'] as const)
     .map((env) => {
       const list = rangeRecords.filter((r) => r.environment === env)
@@ -481,15 +546,20 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     const first = list[0]!
     let updatedAtMs = first.timestampMs
     let latestModel = first.model
+    let sessionProject = first.project
     let activeTokens = 0
     let totalTokens = 0
     let outputTokens = 0
     let cachedInputTokens = 0
+    let maxContextTokens = 0
     for (const item of list) {
       activeTokens += item.activeTokens
       totalTokens += item.totalTokens
       outputTokens += item.outputTokens
       cachedInputTokens += item.cachedInputTokens
+      const ctx = item.inputTokens + item.cachedInputTokens + item.cacheWriteTokens
+      if (ctx > maxContextTokens && item.source !== 'orca-history') maxContextTokens = ctx
+      if (item.project && !sessionProject) sessionProject = item.project
       if (item.timestampMs >= updatedAtMs) {
         updatedAtMs = item.timestampMs
         latestModel = item.model
@@ -503,6 +573,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       agentLabel: first.agentLabel,
       environment: first.environment,
       source: first.source,
+      project: sessionProject,
       model: latestModel,
       updatedAtMs,
       turnCount: list.length,
@@ -510,6 +581,7 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
       totalTokens,
       outputTokens,
       cachedInputTokens,
+      maxContextTokens,
       avgOutputTokPerSec: speed.avg
     })
   }
@@ -525,8 +597,10 @@ export function buildPulseSnapshot(params: BuildSnapshotParams): PulseSnapshot {
     todayTotals,
     throughput,
     agents,
+    projects: projects.slice(0, 40),
     models: models.slice(0, 50),
     daily,
+    hourly,
     environments,
     recentSessions: recentSessions.slice(0, 80),
     rangeSeries,
@@ -553,6 +627,8 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
     'CacheWriteTokens',
     'CacheReadTokens',
     'CacheHitRate',
+    'AvgContextTokens',
+    'MaxContextTokens',
     'Turns',
     'Sessions'
   ].join(',')
@@ -573,8 +649,35 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         a.totals.cacheWriteTokens,
         a.totals.cachedInputTokens,
         a.totals.cacheHitRate,
+        a.totals.avgContextTokens,
+        a.totals.maxContextTokens,
         a.totals.turnCount,
         a.totals.sessionCount
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    )
+  }
+
+  for (const p of snapshot.projects) {
+    rows.push(
+      [
+        'Project',
+        p.project,
+        p.agents.join('+'),
+        p.avgOutputTokPerSec,
+        0,
+        0,
+        p.totals.activeTokens,
+        p.totals.outputTokens,
+        p.totals.inputTokens,
+        p.totals.cacheWriteTokens,
+        p.totals.cachedInputTokens,
+        p.totals.cacheHitRate,
+        p.totals.avgContextTokens,
+        p.totals.maxContextTokens,
+        p.totals.turnCount,
+        p.totals.sessionCount
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -596,6 +699,8 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         m.totals.cacheWriteTokens,
         m.totals.cachedInputTokens,
         m.totals.cacheHitRate,
+        m.totals.avgContextTokens,
+        m.totals.maxContextTokens,
         m.totals.turnCount,
         m.totals.sessionCount
       ]
@@ -618,6 +723,8 @@ export function formatSnapshotCsv(snapshot: PulseSnapshot): string {
         d.inputTokens,
         d.cacheWriteTokens,
         d.cachedInputTokens,
+        0,
+        0,
         0,
         d.turnCount,
         0

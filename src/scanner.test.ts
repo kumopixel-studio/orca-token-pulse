@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { formatCompactTokens } from './format'
-import { buildPulseSnapshot } from './scanner/aggregator'
-import { isCompliantPath, redactDisplayPath } from './scanner/compliance'
+import { buildPulseSnapshot, formatSnapshotCsv } from './scanner/aggregator'
+import { extractProjectName, isCompliantPath, redactDisplayPath } from './scanner/compliance'
 import { DEFAULT_PULSE_SETTINGS, TokenPulseScanner } from './scanner/engine'
 import {
   parseAntigravityTranscriptJsonl,
@@ -51,18 +51,49 @@ test('compliance guard blocks every credential, secret, cookie, and auth file', 
   assert.equal(formatCompactTokens(100_000_000), '0.10B')
   assert.equal(formatCompactTokens(188_000_000), '0.19B')
   assert.equal(formatCompactTokens(1_870_000_000), '1.87B')
+
+  // Privacy-safe project / worktree / bot attribution
+  assert.equal(
+    extractProjectName('C:\\Users\\Alice\\workspace\\orca-token-pulse\\src'),
+    'orca-token-pulse'
+  )
+  assert.equal(
+    extractProjectName('file:///c%3A/Users/Alice/repos/alpha-api'),
+    'alpha-api'
+  )
+  assert.equal(
+    extractProjectName('C:\\Users\\Alice\\.t3\\worktrees\\ev-design-t3-6449fcd9'),
+    'ev-design'
+  )
+  assert.equal(
+    extractProjectName('C--Users-Alice--t3-worktrees-ev-design-t3-6449fcd9-main'),
+    'ev-design'
+  )
+  assert.equal(
+    extractProjectName('C:\\Users\\Alice\\.orca\\bots\\daily-triage'),
+    'Bot · daily-triage'
+  )
+  assert.equal(
+    extractProjectName('C:\\Users\\Alice\\AppData\\Roaming\\orca\\chat-scratch\\abc'),
+    null
+  )
+  assert.equal(extractProjectName('C:\\Users\\Alice'), null)
+  assert.equal(extractProjectName('/home/alice'), null)
 })
 
 test('parseClaudeJsonl separates activeTokens from cachedInputTokens and deduplicates streaming chunks', () => {
   const jsonl = [
     JSON.stringify({
       type: 'user',
+      cwd: 'C:\\Users\\Alice\\workspace\\orca-token-pulse',
+      isSidechain: true,
       sessionId: 'claude-sess-1',
       timestamp: '2026-12-30T01:00:00.000Z',
       message: { role: 'user', content: 'ignored' }
     }),
     JSON.stringify({
       type: 'assistant',
+      isSidechain: true,
       sessionId: 'claude-sess-1',
       requestId: 'req_1',
       timestamp: '2026-12-30T01:00:01.000Z',
@@ -103,6 +134,9 @@ test('parseClaudeJsonl separates activeTokens from cachedInputTokens and dedupli
   assert.equal(r.cachedInputTokens, 20000)
   assert.equal(r.totalTokens, 20760)
   assert.equal(r.durationMs, 2000)
+  assert.equal(r.project, 'orca-token-pulse')
+  assert.equal(r.isSubagent, true)
+  assert.equal(r.reasoningTokens, 50)
 })
 
 test('parseCodexJsonl isolates LLM generation time from tool execution and normalizes activeTokens', () => {
@@ -110,7 +144,11 @@ test('parseCodexJsonl isolates LLM generation time from tool execution and norma
     JSON.stringify({
       timestamp: '2026-12-30T01:10:00.000Z',
       type: 'session_meta',
-      payload: { id: '01a2bcd2-b3b6-7ed0-8c28-8dbeb275f124' }
+      payload: {
+        id: '01a2bcd2-b3b6-7ed0-8c28-8dbeb275f124',
+        cwd: 'C:\\Users\\Alice\\workspace\\codex-core',
+        source: 'subagent'
+      }
     }),
     JSON.stringify({
       timestamp: '2026-12-30T01:10:00.000Z',
@@ -144,6 +182,8 @@ test('parseCodexJsonl isolates LLM generation time from tool execution and norma
   assert.equal(r.activeTokens, 3200) // 3000 + 200
   assert.equal(r.totalTokens, 18200)
   assert.equal(r.durationMs, 4000)
+  assert.equal(r.project, 'codex-core')
+  assert.equal(r.isSubagent, true)
 })
 
 test('parseAntigravityTranscriptJsonl uses final parallel tool step instead of early-stream update_steps', () => {
@@ -309,7 +349,7 @@ test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by ac
         JSON.stringify({
           timestamp: '2026-12-30T04:00:04.000Z',
           type: 'turn_context',
-          payload: { model: 'gpt-6.3-astra' }
+          payload: { model: 'gpt-6.3-astra', cwd: 'C:\\Users\\Alice\\workspace\\orca-token-pulse' }
         }),
         JSON.stringify({
           timestamp: '2026-12-30T04:00:08.000Z',
@@ -322,6 +362,7 @@ test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by ac
               input_tokens: 4000,
               cached_input_tokens: 3000,
               output_tokens: 400,
+              reasoning_output_tokens: 100,
               total_tokens: 4400
             }
           }
@@ -376,6 +417,20 @@ test('TokenPulseScanner scans incrementally, blocks credentials, and ranks by ac
     // Cache read tracked separately = 25000 + 3000 = 28000
     assert.equal(snap.totals.cachedInputTokens, 28_000)
     assert.equal(snap.throughput.avgOutputTokPerSec, 100)
+    // Context depth: Claude prompt = 25500, Codex prompt = 4000 (Orca history excluded from context depth)
+    assert.equal(snap.totals.maxContextTokens, 25_500)
+    assert.ok(snap.totals.avgContextTokens > 0)
+    assert.equal(snap.totals.reasoningTokens, 100)
+    assert.ok(snap.totals.reasoningShare > 0)
+
+    // Project breakdown & 24h rhythm
+    assert.ok(snap.projects.some((p) => p.project === 'orca-token-pulse'))
+    assert.equal(snap.hourly.length, 24)
+    const hourlySum = snap.hourly.reduce((acc, h) => acc + h.activeTokens, 0)
+    assert.equal(hourlySum, 3_000)
+
+    const csv = formatSnapshotCsv(snap)
+    assert.ok(csv.includes('Project,orca-token-pulse'))
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

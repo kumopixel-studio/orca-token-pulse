@@ -1,6 +1,5 @@
-// Token Pulse v2.1 minimalist HTML/SVG sidebar panel.
-// Race-free range switching with client-side per-range cache, monotonic requestSeq guard,
-// zero running/process status tracking, and non-layout-shifting UI feedback.
+// Token Pulse v2.2 minimalist HTML/SVG sidebar panel.
+// Includes Project breakdown, Context depth (avg & peak), Thinking & Subagent share, and 24h coding rhythm.
 
 (function () {
   const AGENT_COLORS = {
@@ -8,13 +7,15 @@
     claude: '#d97706',
     antigravity: '#7c3aed',
     gemini: '#0891b2',
+    'qwen-code': '#4f46e5',
     opencode: '#059669',
     pi: '#db2777',
+    omp: '#be185d',
     cline: '#4f46e5',
     'roo-code': '#0d9488',
     copilot: '#6366f1'
   }
-  const FALLBACK_COLORS = ['#2563eb', '#059669', '#7c3aed', '#d97706', '#0891b2', '#db2777']
+  const FALLBACK_COLORS = ['#2563eb', '#059669', '#7c3aed', '#d97706', '#0891b2', '#db2777', '#4f46e5']
 
   const RANGE_LABELS = {
     today: '今日',
@@ -26,9 +27,9 @@
   const SOURCE_TOGGLES = [
     { key: 'enableClaudeCode', label: 'Claude Code' },
     { key: 'enableCodex', label: 'OpenAI Codex' },
-    { key: 'enableGeminiAntigravity', label: 'Antigravity & Gemini' },
+    { key: 'enableGeminiAntigravity', label: 'Antigravity / Gemini / Qwen' },
     { key: 'enableOpenCode', label: 'OpenCode' },
-    { key: 'enablePi', label: 'Pi Agent' },
+    { key: 'enablePi', label: 'Pi / Oh-My-Pi' },
     { key: 'enableVsCodeAgents', label: 'Cline / Roo / Kilo' },
     { key: 'enableWslScan', label: 'WSL 子系统' },
     { key: 'enableOrcaHistoryFallback', label: 'Orca 会话补充' }
@@ -36,7 +37,7 @@
 
   const state = {
     range: '7d',
-    tab: 'agents',
+    tab: 'agents', // 'agents' | 'projects' | 'models' | 'daily' | 'sessions'
     modelSort: 'tokens',
     sessionQuery: '',
     drawerOpen: false,
@@ -44,6 +45,7 @@
     snapshot: null,
     cacheByRange: {},
     selectedDayIdx: -1,
+    selectedHourIdx: -1,
     requestSeq: 0,
     userTouchedBeforePrefs: false
   }
@@ -54,12 +56,11 @@
 
   function fmtTok(n) {
     if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0'
-    // Switch to Billion (B) once reaching 100M (1亿 = 1e8), e.g. 1.33亿 -> 0.13B
     if (n >= 1e11) return (n / 1e9).toFixed(1) + 'B'
     if (n >= 1e8) return (n / 1e9).toFixed(2) + 'B'
     if (n >= 1e7) return (n / 1e6).toFixed(1) + 'M'
     if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M'
-    if (n >= 1e4) return (n / 1e3).toFixed(1) + 'K'
+    if (n >= 1e5) return Math.round(n / 1e3) + 'K'
     if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'
     return String(Math.round(n))
   }
@@ -96,6 +97,7 @@
       snap.totals.turnCount,
       snap.throughput.avgOutputTokPerSec,
       snap.throughput.peakOutputTokPerSec,
+      (snap.projects || []).length,
       (snap.sources || []).map((s) => `${s.id}:${s.enabled}:${s.recordCount}`).join(',')
     ].join('|')
   }
@@ -183,11 +185,13 @@
         'NewInputTokens',
         'CacheReadTokens',
         'CacheHitRate',
+        'AvgContextTokens',
+        'MaxContextTokens',
         'Turns',
         'Sessions'
       ].join(',')
     ]
-    for (const a of snap.agents) {
+    for (const a of snap.agents || []) {
       rows.push(
         [
           'Agent',
@@ -200,6 +204,8 @@
           a.totals.inputTokens,
           a.totals.cachedInputTokens,
           a.totals.cacheHitRate,
+          a.totals.avgContextTokens,
+          a.totals.maxContextTokens,
           a.totals.turnCount,
           a.totals.sessionCount
         ]
@@ -207,7 +213,29 @@
           .join(',')
       )
     }
-    for (const m of snap.models) {
+    for (const p of snap.projects || []) {
+      rows.push(
+        [
+          'Project',
+          p.project,
+          p.agents.join('+'),
+          p.avgOutputTokPerSec,
+          0,
+          p.totals.activeTokens,
+          p.totals.outputTokens,
+          p.totals.inputTokens,
+          p.totals.cachedInputTokens,
+          p.totals.cacheHitRate,
+          p.totals.avgContextTokens,
+          p.totals.maxContextTokens,
+          p.totals.turnCount,
+          p.totals.sessionCount
+        ]
+          .map(esc)
+          .join(',')
+      )
+    }
+    for (const m of snap.models || []) {
       rows.push(
         [
           'Model',
@@ -220,6 +248,8 @@
           m.totals.inputTokens,
           m.totals.cachedInputTokens,
           m.totals.cacheHitRate,
+          m.totals.avgContextTokens,
+          m.totals.maxContextTokens,
           m.totals.turnCount,
           m.totals.sessionCount
         ]
@@ -441,6 +471,24 @@
     )
     const inPct = Math.max(0, 100 - outPct - writePct)
 
+    const thinkingText =
+      tot.reasoningTokens > 0 && tot.reasoningShare > 0
+        ? `${fmtTok(tot.reasoningTokens)} (${fmtPct(tot.reasoningShare)})`
+        : fmtTok(tot.reasoningTokens)
+
+    const contextText =
+      tot.maxContextTokens > 0
+        ? `${fmtTok(tot.avgContextTokens)} / ${fmtTok(tot.maxContextTokens)}`
+        : '—'
+
+    const hasSubagent = tot.subagentActiveTokens > 0 && tot.activeTokens > 0
+    const sixthKey = hasSubagent ? '子 Agent' : '单轮均输出'
+    const sixthVal = hasSubagent
+      ? `${fmtTok(tot.subagentActiveTokens)} (${fmtPct(tot.subagentActiveTokens / tot.activeTokens)})`
+      : tot.turnCount > 0
+        ? fmtTok(Math.round(tot.outputTokens / tot.turnCount))
+        : '0'
+
     return el('section', { className: 'card' }, [
       el('div', { className: 'card-top' }, [
         el(
@@ -523,9 +571,17 @@
             textContent: fmtTok(tot.cachedInputTokens)
           })
         ]),
+        el('div', { className: 'kv-item', title: '内部思考/推理 Token 占总输出比例' }, [
+          el('span', { className: 'kv-k', textContent: '思考推理' }),
+          el('span', { className: 'kv-v', textContent: thinkingText })
+        ]),
+        el('div', { className: 'kv-item', title: '单轮平均上下文体积 / 单轮最大上下文峰值' }, [
+          el('span', { className: 'kv-k', textContent: '上下文均/峰' }),
+          el('span', { className: 'kv-v', textContent: contextText })
+        ]),
         el('div', { className: 'kv-item' }, [
-          el('span', { className: 'kv-k', textContent: '其中思考' }),
-          el('span', { className: 'kv-v', textContent: fmtTok(tot.reasoningTokens) })
+          el('span', { className: 'kv-k', textContent: sixthKey }),
+          el('span', { className: 'kv-v', textContent: sixthVal })
         ])
       ])
     ])
@@ -533,7 +589,7 @@
 
   function renderAgentsList(snap) {
     if (!snap.agents || snap.agents.length === 0) {
-      return el('div', { className: 'empty-box', textContent: '当前时间周期内暂无 Agent 记录' })
+      return el('div', { className: 'empty-box', textContent: '当前周期内暂无 Agent 记录' })
     }
     return el(
       'div',
@@ -568,6 +624,58 @@
               textContent: `输出 ${fmtTok(a.totals.outputTokens)} · 缓存复用 ${fmtTok(a.totals.cachedInputTokens)}`
             }),
             el('span', { className: 'mono', textContent: `${a.totals.sessionCount} 会话` })
+          ])
+        ])
+      })
+    )
+  }
+
+  function renderProjectsList(snap) {
+    const projects = snap.projects || []
+    if (projects.length === 0) {
+      return el('div', { className: 'empty-box', textContent: '当前周期内暂未识别到关联工作区项目' })
+    }
+    let maxAct = 1
+    for (const p of projects) {
+      if (p.totals.activeTokens > maxAct) maxAct = p.totals.activeTokens
+    }
+
+    return el(
+      'div',
+      { className: 'list' },
+      projects.slice(0, 30).map((p, idx) => {
+        const color = FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
+        const pct = Math.min(100, Math.max(2, (p.totals.activeTokens / maxAct) * 100))
+        const ctxNote =
+          p.totals.maxContextTokens > 0 ? ` · 峰上下文 ${fmtTok(p.totals.maxContextTokens)}` : ''
+        return el('div', { className: 'item-card' }, [
+          el('div', { className: 'item-head' }, [
+            el('div', { className: 'item-title', title: p.project }, [
+              el('span', { className: 'swatch', style: `background:${color}` }),
+              el('span', { className: 'item-title-text mono', textContent: p.project })
+            ]),
+            el('div', { className: 'item-nums' }, [
+              p.avgOutputTokPerSec > 0
+                ? el('span', {
+                    className: 'item-rate',
+                    textContent: `${fmtRateNum(p.avgOutputTokPerSec)} tok/s`
+                  })
+                : null,
+              el('span', { className: 'item-primary', textContent: fmtTok(p.totals.activeTokens) })
+            ])
+          ]),
+          el('div', { className: 'slim-track' }, [
+            el('div', {
+              className: 'slim-fill',
+              style: `width:${pct.toFixed(1)}%;background:${color}`
+            })
+          ]),
+          el('div', { className: 'item-sub' }, [
+            el('span', {
+              style: 'overflow:hidden;text-overflow:ellipsis',
+              textContent: `${p.agents.join(' · ')}${ctxNote}`
+            }),
+            el('span', { className: 'mono', textContent: `${p.totals.sessionCount} 会话` })
           ])
         ])
       })
@@ -663,20 +771,103 @@
     return el('div', { className: 'list' }, [sortToggle, ...cards])
   }
 
+  function renderHourlyCard(snap) {
+    const hourly = snap.hourly || []
+    let maxHr = 0
+    let peakHour = 0
+    for (const h of hourly) {
+      if (h.activeTokens > maxHr) {
+        maxHr = h.activeTokens
+        peakHour = h.hour
+      }
+    }
+    if (maxHr <= 0) return null
+
+    const W = 340
+    const H = 62
+    const padX = 6
+    const padY = 6
+    const slotW = (W - padX * 2) / 24
+    const barW = Math.max(3, slotW * 0.7)
+
+    const defaultIdx =
+      state.selectedHourIdx >= 0 && state.selectedHourIdx < 24 ? state.selectedHourIdx : peakHour
+    const selH = hourly[defaultIdx] || hourly[peakHour]
+
+    const fmtHourSpan = (hr) =>
+      `${String(hr).padStart(2, '0')}:00–${String((hr + 1) % 24).padStart(2, '0')}:00`
+
+    const hrLeft = el('span', {
+      className: 'mono',
+      textContent: `${fmtHourSpan(selH.hour)} · 实际 ${fmtTok(selH.activeTokens)}`
+    })
+    const hrRight = el('span', {
+      className: 'mono',
+      textContent: `输出 ${fmtTok(selH.outputTokens)} · ${fmtTok(selH.turnCount)} 轮`
+    })
+
+    const rects = hourly.map((b, i) => {
+      const h = b.activeTokens > 0 ? Math.max(3, (b.activeTokens / maxHr) * (H - padY * 2)) : 1.5
+      const x = padX + i * slotW + (slotW - barW) / 2
+      const y = H - padY - h
+      const rect = svgEl('rect', {
+        x: x.toFixed(1),
+        y: y.toFixed(1),
+        width: barW.toFixed(1),
+        height: h.toFixed(1),
+        rx: '1.5',
+        fill: 'var(--tp-green)',
+        'fill-opacity': i === defaultIdx ? '0.95' : b.activeTokens > 0 ? '0.45' : '0.12',
+        style: 'cursor:pointer'
+      })
+      rect.addEventListener('mouseenter', () => {
+        state.selectedHourIdx = i
+        hrLeft.textContent = `${fmtHourSpan(b.hour)} · 实际 ${fmtTok(b.activeTokens)}`
+        hrRight.textContent = `输出 ${fmtTok(b.outputTokens)} · ${fmtTok(b.turnCount)} 轮`
+        rects.forEach((r, idx) =>
+          r.setAttribute(
+            'fill-opacity',
+            idx === i ? '0.95' : hourly[idx].activeTokens > 0 ? '0.45' : '0.12'
+          )
+        )
+      })
+      return rect
+    })
+
+    return el('div', { className: 'card' }, [
+      el('div', { className: 'card-top' }, [
+        el('span', { className: 'label-row', textContent: '24 小时活跃时段分布' }),
+        el('span', {
+          className: 'meta-note mono',
+          textContent: `高峰 ${String(peakHour).padStart(2, '0')}:00`
+        })
+      ]),
+      el('div', { className: 'chart-box', style: 'height:62px' }, [
+        svgEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' }, rects)
+      ]),
+      el('div', { className: 'scrub-bar' }, [hrLeft, hrRight])
+    ])
+  }
+
   function renderDailyView(snap) {
     const days = snap.daily || []
     if (days.length === 0) {
-      return el('div', { className: 'empty-box', textContent: '当前周期内暂无按日趋势' })
+      return el('div', { className: 'empty-box', textContent: '当前周期内暂无趋势数据' })
     }
 
     const recentDays = days.slice(-21)
     let maxAct = 1
+    let sumAct = 0
+    for (const d of days) {
+      sumAct += d.activeTokens
+    }
     for (const d of recentDays) {
       if (d.activeTokens > maxAct) maxAct = d.activeTokens
     }
+    const dailyAvg = Math.round(sumAct / days.length)
 
     const W = 340
-    const H = 84
+    const H = 76
     const padX = 6
     const padY = 8
     const plotW = W - padX * 2
@@ -725,11 +916,17 @@
     })
 
     const chartCard = el('div', { className: 'card' }, [
-      el('div', { className: 'chart-box', style: 'height:84px' }, [
+      el('div', { className: 'card-top' }, [
+        el('span', { className: 'label-row', textContent: '按日实际消耗趋势' }),
+        el('span', { className: 'meta-note mono', textContent: `日均 ${fmtTok(dailyAvg)}` })
+      ]),
+      el('div', { className: 'chart-box', style: 'height:76px' }, [
         svgEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' }, rects)
       ]),
       el('div', { className: 'scrub-bar' }, [readoutLeft, readoutRight])
     ])
+
+    const hourlyCard = renderHourlyCard(snap)
 
     const rows = [...days]
       .reverse()
@@ -757,14 +954,14 @@
         ])
       )
 
-    return el('div', { className: 'list' }, [chartCard, ...rows])
+    return el('div', { className: 'list' }, [chartCard, hourlyCard, ...rows])
   }
 
   function renderSessionsView(snap) {
     const searchInput = el('input', {
       type: 'search',
       className: 'search-input',
-      placeholder: '搜索 Agent、模型或 WSL...',
+      placeholder: '搜索 Agent、项目、模型或 WSL...',
       value: state.sessionQuery
     })
     searchInput.addEventListener('input', (e) => {
@@ -786,6 +983,7 @@
       if (!q) return true
       return (
         s.agentLabel.toLowerCase().includes(q) ||
+        (s.project && s.project.toLowerCase().includes(q)) ||
         s.model.toLowerCase().includes(q) ||
         s.environment.toLowerCase().includes(q) ||
         s.sessionId.toLowerCase().includes(q)
@@ -799,17 +997,22 @@
     return el(
       'div',
       { className: 'list' },
-      list.slice(0, 40).map((s, idx) =>
-        el('div', { className: 'item-card' }, [
+      list.slice(0, 40).map((s, idx) => {
+        const titleParts = [s.agentLabel]
+        if (s.project) titleParts.push(s.project)
+        if (s.environment === 'wsl') titleParts.push('WSL')
+        const ctxNote = s.maxContextTokens > 0 ? ` · ctx ${fmtTok(s.maxContextTokens)}` : ''
+
+        return el('div', { className: 'item-card' }, [
           el('div', { className: 'item-head' }, [
-            el('div', { className: 'item-title' }, [
+            el('div', { className: 'item-title', title: titleParts.join(' · ') }, [
               el('span', {
                 className: 'swatch',
                 style: `background:${colorForAgent(s.agent, idx)}`
               }),
               el('span', {
                 className: 'item-title-text',
-                textContent: s.agentLabel + (s.environment === 'wsl' ? ' · WSL' : '')
+                textContent: titleParts.join(' · ')
               })
             ]),
             el('div', { className: 'item-nums' }, [
@@ -826,12 +1029,15 @@
             el('span', {
               className: 'mono',
               style: 'overflow:hidden;text-overflow:ellipsis',
-              textContent: s.model
+              textContent: `${s.model}${ctxNote}`
             }),
-            el('span', { className: 'mono', textContent: `${s.turnCount} 轮 · ${fmtDateShort(s.updatedAtMs)}` })
+            el('span', {
+              className: 'mono',
+              textContent: `${s.turnCount} 轮 · ${fmtDateShort(s.updatedAtMs)}`
+            })
           ])
         ])
-      )
+      })
     )
   }
 
@@ -896,7 +1102,6 @@
     const root = document.getElementById('root')
     if (!root) return
 
-    // Preserve vertical scroll position across non-tab re-renders
     const prevScrollY = window.scrollY
     root.textContent = ''
 
@@ -915,9 +1120,10 @@
     root.appendChild(renderConsumptionCard(snap))
 
     const tabs = [
-      { id: 'agents', label: `Agent (${snap.agents.length})` },
+      { id: 'agents', label: 'Agent' },
+      { id: 'projects', label: '项目' },
       { id: 'models', label: '模型' },
-      { id: 'daily', label: '按日' },
+      { id: 'daily', label: '趋势' },
       { id: 'sessions', label: '会话' }
     ]
 
@@ -941,7 +1147,8 @@
     )
     root.appendChild(nav)
 
-    if (state.tab === 'models') root.appendChild(renderModelsList(snap))
+    if (state.tab === 'projects') root.appendChild(renderProjectsList(snap))
+    else if (state.tab === 'models') root.appendChild(renderModelsList(snap))
     else if (state.tab === 'daily') root.appendChild(renderDailyView(snap))
     else if (state.tab === 'sessions') root.appendChild(renderSessionsView(snap))
     else root.appendChild(renderAgentsList(snap))
@@ -981,7 +1188,6 @@
         range: targetRange,
         forceRescan: Boolean(forceRescan)
       })
-      // Ignore stale responses if the user already clicked another range tab
       if (seq !== state.requestSeq || targetRange !== state.range) {
         return
       }
@@ -992,10 +1198,12 @@
         state.loading = false
         if (forceRescan) {
           state.selectedDayIdx = -1
+          state.selectedHourIdx = -1
           render()
           showToast(`已刷新（${snap.scanDurationMs}ms）`)
         } else if (snapshotSignature(snap) !== prevSig) {
           state.selectedDayIdx = -1
+          state.selectedHourIdx = -1
           render()
         }
       }
@@ -1017,10 +1225,9 @@
     state.userTouchedBeforePrefs = true
     state.range = nextRange
     state.selectedDayIdx = -1
+    state.selectedHourIdx = -1
     saveUiPrefs()
 
-    // Instant synchronous switch if we already cached this range in memory;
-    // otherwise keep current cards steady (no empty flash!) while <1ms worker reply arrives.
     if (state.cacheByRange[nextRange]) {
       state.snapshot = state.cacheByRange[nextRange]
       render()
@@ -1133,6 +1340,7 @@
           }
           if (
             prefs.tab === 'agents' ||
+            prefs.tab === 'projects' ||
             prefs.tab === 'models' ||
             prefs.tab === 'daily' ||
             prefs.tab === 'sessions'

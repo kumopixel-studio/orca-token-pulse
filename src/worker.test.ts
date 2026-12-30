@@ -40,7 +40,10 @@ test('worker switches ranges instantaneously from memory cache with distinct tok
         JSON.stringify({
           timestamp: '2026-12-30T06:00:00.000Z',
           type: 'turn_context',
-          payload: { model: 'gpt-6.3-astra' }
+          payload: {
+            model: 'gpt-6.3-astra',
+            cwd: 'C:\\Users\\Alice\\workspace\\orca-token-pulse'
+          }
         }),
         JSON.stringify({
           timestamp: '2026-12-30T06:00:05.000Z',
@@ -110,6 +113,10 @@ test('worker switches ranges instantaneously from memory cache with distinct tok
     assert.equal(snapToday.totals.activeTokens, 4_000)
     assert.equal(snapToday.throughput.avgOutputTokPerSec, 90)
     assert.equal(snapToday.rangeSeries.length, 1)
+    assert.equal(snapToday.projects.length, 1)
+    assert.equal(snapToday.projects[0]?.project, 'orca-token-pulse')
+    assert.equal(snapToday.hourly.length, 24)
+    assert.equal(snapToday.totals.maxContextTokens, 10_000)
 
     // 2. Switch to '7d' without rescanning: reuses cached dataset (agent.listSessions still called only once!)
     const snap7d = await worker.request('pulse.getSnapshot', {

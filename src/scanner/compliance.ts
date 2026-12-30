@@ -129,3 +129,98 @@ export function formatAgentLabel(agent: string): string {
   const key = (agent || 'unknown').trim().toLowerCase()
   return KNOWN_AGENT_LABELS[key] ?? (agent || 'Unknown Agent')
 }
+
+const IGNORED_SCRATCH_MARKERS = [
+  '/chat-scratch/',
+  '/acp-temp/',
+  '/acp-tool-free/',
+  '/acp-text-task-homes/',
+  '/acp-listing-sessions/'
+]
+
+const WORKSPACE_CONTAINERS = new Set([
+  'workspace',
+  'workspaces',
+  'repos',
+  'repositories',
+  'projects',
+  'code',
+  'dev',
+  'git'
+])
+
+/**
+ * Extracts a clean, privacy-safe repository / project folder name from a local path,
+ * `file://` URI, or Claude/Pi encoded folder name (without ever retaining user home usernames).
+ */
+export function extractProjectName(rawPathOrUri: string | null | undefined): string | null {
+  if (!rawPathOrUri || typeof rawPathOrUri !== 'string') return null
+  let cleaned = rawPathOrUri.trim()
+  if (!cleaned) return null
+
+  if (cleaned.startsWith('file://')) {
+    try {
+      cleaned = decodeURIComponent(cleaned.replace(/^file:\/\/\/?/, ''))
+    } catch {
+      cleaned = cleaned.replace(/^file:\/\/\/?/, '')
+    }
+  }
+
+  const norm = cleaned.replace(/\\/g, '/').replace(/\/+$/, '')
+  const lower = norm.toLowerCase()
+
+  for (const marker of IGNORED_SCRATCH_MARKERS) {
+    if (lower.includes(marker)) return null
+  }
+
+  // Encoded Claude/Pi folder names, e.g. "C--Users-Name--t3-worktrees-ev-design-t3-6449fcd9-..."
+  const t3EncodedMatch = /t3-worktrees-([a-z0-9._-]+?)-t3-[0-9a-f]{6,}/i.exec(norm)
+  if (t3EncodedMatch && t3EncodedMatch[1]) {
+    return t3EncodedMatch[1]
+  }
+  const encodedWorkspaceMatch = /-(?:workspace|workspaces|repos|projects)-([a-z0-9._-]+)/i.exec(norm)
+  if (!norm.includes('/') && encodedWorkspaceMatch && encodedWorkspaceMatch[1]) {
+    return encodedWorkspaceMatch[1]
+  }
+
+  // Orca worktrees: /.t3/worktrees/<project>-t3-<hash>
+  const t3PathMatch = /\/\.t3\/worktrees\/([a-z0-9._-]+?)-t3-[0-9a-f]{6,}/i.exec(norm)
+  if (t3PathMatch && t3PathMatch[1]) {
+    return t3PathMatch[1]
+  }
+
+  // Orca bots: /.orca/bots/<bot-name>
+  const botMatch = /\/\.orca\/bots\/([^/]+)/i.exec(norm)
+  if (botMatch && botMatch[1]) {
+    return `Bot · ${botMatch[1]}`
+  }
+
+  if (lower.includes('/.orca/threads/')) {
+    return 'Orca Thread'
+  }
+
+  const parts = norm.split('/').filter(Boolean)
+  if (parts.length === 0) return null
+
+  // Ignore bare user home directory (e.g., C:/Users/Alice or /home/alice)
+  if (
+    (parts.length === 3 && /^[a-z]:$/i.test(parts[0]!) && parts[1]!.toLowerCase() === 'users') ||
+    (parts.length === 2 && (parts[0]!.toLowerCase() === 'home' || parts[0]!.toLowerCase() === 'users'))
+  ) {
+    return null
+  }
+
+  // Group subfolders/worktrees under top-level project inside workspace/repos/projects
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (WORKSPACE_CONTAINERS.has(parts[i]!.toLowerCase())) {
+      const candidate = parts[i + 1]!
+      if (candidate && !candidate.startsWith('.')) {
+        return candidate
+      }
+    }
+  }
+
+  const leaf = parts[parts.length - 1]!
+  if (!leaf || leaf.startsWith('.') || /^[a-z]:$/i.test(leaf)) return null
+  return leaf
+}

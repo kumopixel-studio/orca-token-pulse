@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.2.0 (2026-12-30)
+
+- **新增跨 Agent 工作区「项目」消耗归属页签**：
+  - 自动从 Claude Code、OpenAI Codex、Antigravity（只读关联工作区 URI 与父子会话继承，不读取任何会话标题或正文）、OpenCode、Gemini CLI、Qwen Code、Pi / Oh-My-Pi 提取项目目录名，并将 Orca `.t3/worktrees/<project>-t3-*` 工作树智能归并至主项目下，「会话」搜索与 CSV 导出同步支持项目维度。
+- **新增「上下文深度」「思考推理占比」与「子 Agent 消耗占比」**：
+  - 消耗卡片扩展为紧凑 3×2 指标矩阵，新增单轮平均上下文体积与最大上下文峰值（`avg / 峰max`）、内部思考推理 Token 占输出比例，以及子 Agent / Sidechain 派生任务消耗占比。
+- **新增「24 小时活跃时段分布」图表**：
+  - 在「趋势」页签内置 24 小时本地活跃时段柱状图与高峰时段标记，支持悬停逐小时查看实际消耗、输出量与交互轮数。
+- **扩展更多本地 Agent 扫描目录**：
+  - 新增支持 Claude Code XDG 目录（`~/.config/claude/projects`）、Qwen Code CLI（`~/.qwen/tmp`）、Oh-My-Pi（`~/.omp/agent/sessions`）以及 VSCodium / Trae 下的 Cline / Roo Code / Kilo Code。
+
 ## v2.1.1 (2026-12-30)
 
 - **优化亿级 Token 单位进位**：当 Token 数量达到 1 亿（`>= 100,000,000`）时统一按 `B`（Billion，如 `0.13B`、`0.19B`、`1.87B`）展示，面板与底部状态栏同步生效。

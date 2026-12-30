@@ -1,5 +1,5 @@
-// Incremental, read-only local & WSL multi-agent usage scanner.
-// Uses mtimeMs + size watermarks so recurring live tok/s ticks only parse newly modified files.
+// Incremental, read-only local & WSL multi-agent usage scanner (v2.2).
+// Enriches project/workspace attribution, subagent lineage, and cross-platform XDG/IDE coverage.
 
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
@@ -12,7 +12,12 @@ import type {
   SourceAuditItem,
   UsageTurnRecord
 } from '../protocol'
-import { isCompliantPath, redactDisplayPath, shouldSkipDirectory } from './compliance'
+import {
+  extractProjectName,
+  isCompliantPath,
+  redactDisplayPath,
+  shouldSkipDirectory
+} from './compliance'
 import {
   parseAntigravityTranscriptJsonl,
   parseClaudeJsonl,
@@ -45,6 +50,16 @@ type CachedSqliteState = {
   recordsById: Map<string, UsageTurnRecord>
 }
 
+type AgyConversationMeta = {
+  project: string | null
+  isSubagent: boolean
+}
+
+type CachedAgySummaryDb = {
+  mtimeMs: number
+  metaByConvId: Map<string, AgyConversationMeta>
+}
+
 type ScanTarget = {
   id: string
   settingKey: keyof PulseSettingsConfig
@@ -57,9 +72,11 @@ type ScanTarget = {
     | 'codex-jsonl'
     | 'antigravity-jsonl'
     | 'gemini-cli-json'
+    | 'qwen-cli-json'
     | 'opencode-sqlite'
     | 'opencode-json'
     | 'pi-jsonl'
+    | 'omp-jsonl'
     | 'cline-json'
     | 'roo-json'
     | 'kilo-json'
@@ -144,6 +161,7 @@ function openReadOnlySqlite(dbPath: string): MinimalSqliteDb | null {
 export class TokenPulseScanner {
   private readonly fileCache = new Map<string, CachedFileRecord>()
   private readonly sqliteCache = new Map<string, CachedSqliteState>()
+  private readonly agyMetaCache = new Map<string, CachedAgySummaryDb>()
   private discoveredWslHomes: string[] | null = null
   private blockedCredentialCount = 0
   private readonly overrides: ScannerRootOverrides
@@ -155,6 +173,7 @@ export class TokenPulseScanner {
   public clearCache(): void {
     this.fileCache.clear()
     this.sqliteCache.clear()
+    this.agyMetaCache.clear()
     this.blockedCredentialCount = 0
   }
 
@@ -232,6 +251,15 @@ export class TokenPulseScanner {
           kind: 'claude-jsonl'
         },
         {
+          id: `claude-xdg-${suffix}`,
+          settingKey: 'enableClaudeCode',
+          label: env === 'wsl' ? 'Claude XDG (WSL)' : 'Claude Code (XDG)',
+          enabled: config.enableClaudeCode && (env !== 'wsl' || config.enableWslScan),
+          environment: env,
+          rootPath: join(rootHome, '.config', 'claude', 'projects'),
+          kind: 'claude-jsonl'
+        },
+        {
           id: `codex-sessions-${suffix}`,
           settingKey: 'enableCodex',
           label: env === 'wsl' ? 'OpenAI Codex (WSL)' : 'OpenAI Codex',
@@ -268,6 +296,15 @@ export class TokenPulseScanner {
           kind: 'gemini-cli-json'
         },
         {
+          id: `qwen-cli-${suffix}`,
+          settingKey: 'enableGeminiAntigravity',
+          label: env === 'wsl' ? 'Qwen Code (WSL)' : 'Qwen Code',
+          enabled: config.enableGeminiAntigravity && (env !== 'wsl' || config.enableWslScan),
+          environment: env,
+          rootPath: join(rootHome, '.qwen', 'tmp'),
+          kind: 'qwen-cli-json'
+        },
+        {
           id: `opencode-db-${suffix}`,
           settingKey: 'enableOpenCode',
           label: env === 'wsl' ? 'OpenCode (WSL)' : 'OpenCode',
@@ -293,6 +330,15 @@ export class TokenPulseScanner {
           environment: env,
           rootPath: join(rootHome, '.pi', 'agent', 'sessions'),
           kind: 'pi-jsonl'
+        },
+        {
+          id: `omp-agent-${suffix}`,
+          settingKey: 'enablePi',
+          label: env === 'wsl' ? 'Oh-My-Pi (WSL)' : 'Oh-My-Pi',
+          enabled: config.enablePi && (env !== 'wsl' || config.enableWslScan),
+          environment: env,
+          rootPath: join(rootHome, '.omp', 'agent', 'sessions'),
+          kind: 'omp-jsonl'
         }
       )
     }
@@ -339,7 +385,7 @@ export class TokenPulseScanner {
       kind: 'antigravity-jsonl'
     })
 
-    for (const ideName of ['Code', 'Cursor', 'Windsurf']) {
+    for (const ideName of ['Code', 'Cursor', 'Windsurf', 'VSCodium', 'Trae']) {
       const gsRoot = join(roaming, ideName, 'User', 'globalStorage')
       targets.push(
         {
@@ -433,6 +479,111 @@ export class TokenPulseScanner {
     return results
   }
 
+  /**
+   * Reads non-sensitive workspace URI & parent lineage metadata from Antigravity's
+   * `conversation_summaries.db` (never reading `title`, `preview`, or `raw_summary`).
+   */
+  private readAntigravitySummaryMeta(summaryDbPath: string): Map<string, AgyConversationMeta> {
+    if (!isCompliantPath(summaryDbPath) || !existsSync(summaryDbPath)) {
+      return new Map()
+    }
+    let mtimeMs = 0
+    try {
+      mtimeMs = statSync(summaryDbPath).mtimeMs
+      const walPath = `${summaryDbPath}-wal`
+      if (existsSync(walPath)) {
+        mtimeMs = Math.max(mtimeMs, statSync(walPath).mtimeMs)
+      }
+    } catch {
+      return new Map()
+    }
+
+    const cached = this.agyMetaCache.get(summaryDbPath)
+    if (cached && cached.mtimeMs === mtimeMs) {
+      return cached.metaByConvId
+    }
+
+    const db = openReadOnlySqlite(summaryDbPath)
+    if (!db) return cached?.metaByConvId ?? new Map()
+
+    const rawRows: {
+      id: string
+      parentId: string | null
+      depth: number
+      project: string | null
+    }[] = []
+
+    try {
+      const rows = db
+        .prepare(
+          'SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries LIMIT 10000'
+        )
+        .all()
+      for (const r of rows) {
+        const id = typeof r.conversation_id === 'string' ? r.conversation_id : ''
+        if (!id) continue
+        let project: string | null = null
+        if (typeof r.workspace_uris === 'string' && r.workspace_uris.startsWith('[')) {
+          try {
+            const uris = JSON.parse(r.workspace_uris) as unknown[]
+            let fallbackThread: string | null = null
+            for (const u of uris) {
+              if (typeof u === 'string') {
+                const candidate = extractProjectName(u)
+                if (candidate && candidate !== 'Orca Thread') {
+                  project = candidate
+                  break
+                }
+                if (candidate === 'Orca Thread') {
+                  fallbackThread = candidate
+                }
+              }
+            }
+            if (!project && fallbackThread) project = fallbackThread
+          } catch {
+            // ignore
+          }
+        }
+        const parentId =
+          typeof r.parent_conversation_id === 'string' && r.parent_conversation_id
+            ? r.parent_conversation_id
+            : null
+        const depth = typeof r.nesting_depth === 'number' ? r.nesting_depth : 0
+        rawRows.push({ id, parentId, depth, project })
+      }
+    } catch {
+      // schema variation
+    } finally {
+      try {
+        db.close()
+      } catch {
+        // ignore
+      }
+    }
+
+    const byId = new Map(rawRows.map((r) => [r.id, r]))
+    const metaByConvId = new Map<string, AgyConversationMeta>()
+    for (const r of rawRows) {
+      let proj = r.project
+      let curParent = r.parentId
+      let hops = 0
+      while (!proj && curParent && hops < 5) {
+        const pRow = byId.get(curParent)
+        if (!pRow) break
+        proj = pRow.project
+        curParent = pRow.parentId
+        hops++
+      }
+      metaByConvId.set(r.id, {
+        project: proj,
+        isSubagent: r.depth > 0 || Boolean(r.parentId)
+      })
+    }
+
+    this.agyMetaCache.set(summaryDbPath, { mtimeMs, metaByConvId })
+    return metaByConvId
+  }
+
   private parseCachedFile(
     filePath: string,
     parser: (content: string) => UsageTurnRecord[]
@@ -521,12 +672,22 @@ export class TokenPulseScanner {
     }
 
     try {
-      // Strictly query ONLY session_message; never touch account, control_account, credential, or env_secret!
-      const rows = db
-        .prepare(
-          'SELECT id, session_id, time_created, time_updated, data FROM session_message WHERE type = ? AND time_updated >= ? ORDER BY time_updated ASC LIMIT 10000'
-        )
-        .all('assistant', state.maxTimeUpdated)
+      // Strictly query ONLY session_message joined with session_v2 directory/parent_id;
+      // never touch account, control_account, credential, or env_secret!
+      let rows: Record<string, unknown>[]
+      try {
+        rows = db
+          .prepare(
+            'SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, s.directory, s.parent_id FROM session_message m LEFT JOIN session_v2 s ON s.id = m.session_id WHERE m.type = ? AND m.time_updated >= ? ORDER BY m.time_updated ASC LIMIT 10000'
+          )
+          .all('assistant', state.maxTimeUpdated)
+      } catch {
+        rows = db
+          .prepare(
+            'SELECT id, session_id, time_created, time_updated, data FROM session_message WHERE type = ? AND time_updated >= ? ORDER BY time_updated ASC LIMIT 10000'
+          )
+          .all('assistant', state.maxTimeUpdated)
+      }
 
       for (const r of rows) {
         const row: OpenCodeMessageRow = {
@@ -534,7 +695,9 @@ export class TokenPulseScanner {
           session_id: typeof r.session_id === 'string' ? r.session_id : 'opencode',
           time_created: typeof r.time_created === 'number' ? r.time_created : 0,
           time_updated: typeof r.time_updated === 'number' ? r.time_updated : 0,
-          data: typeof r.data === 'string' ? r.data : ''
+          data: typeof r.data === 'string' ? r.data : '',
+          directory: typeof r.directory === 'string' ? r.directory : null,
+          parent_id: typeof r.parent_id === 'string' ? r.parent_id : null
         }
         if (row.time_updated > state.maxTimeUpdated) {
           state.maxTimeUpdated = row.time_updated
@@ -604,12 +767,22 @@ export class TokenPulseScanner {
           files = this.collectMatchingFiles(
             target.rootPath,
             (_f, name) => name.endsWith('.jsonl'),
-            4
+            5
           )
           for (const f of files) {
+            const norm = f.replace(/\\/g, '/')
+            const isSub = norm.includes('/subagents/')
+            const folderHint = isSub
+              ? basename(dirname(dirname(dirname(f))))
+              : basename(dirname(f))
             const hint = basename(f, '.jsonl')
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) => parseClaudeJsonl(c, hint, target.environment))
+              ...this.parseCachedFile(f, (c) =>
+                parseClaudeJsonl(c, hint, target.environment, {
+                  projectHint: folderHint,
+                  isSubagentHint: isSub
+                })
+              )
             )
           }
         } else if (target.kind === 'codex-jsonl') {
@@ -631,14 +804,32 @@ export class TokenPulseScanner {
             6
           )
           for (const f of files) {
-            const convDir = basename(dirname(dirname(dirname(f))))
-            targetRecords.push(
-              ...this.parseCachedFile(f, (c) =>
-                parseAntigravityTranscriptJsonl(c, convDir || 'agy', target.environment)
-              )
+            // Path layout: <agy-session-root>/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+            const convDirPath = dirname(dirname(dirname(f)))
+            const convId = basename(convDirPath)
+            const agySessionRoot = dirname(dirname(convDirPath))
+            const metaMap = this.readAntigravitySummaryMeta(
+              join(agySessionRoot, 'conversation_summaries.db')
             )
+            const convMeta = metaMap.get(convId)
+
+            const records = this.parseCachedFile(f, (c) =>
+              parseAntigravityTranscriptJsonl(c, convId || 'agy', target.environment, {
+                projectHint: convMeta?.project ?? null,
+                isSubagentHint: convMeta?.isSubagent ?? false
+              })
+            )
+            // Keep project attribution fresh even when transcript.jsonl itself was cached
+            if (convMeta && (convMeta.project || convMeta.isSubagent)) {
+              for (const rec of records) {
+                if (!rec.project && convMeta.project) rec.project = convMeta.project
+                if (convMeta.isSubagent) rec.isSubagent = true
+              }
+            }
+            targetRecords.push(...records)
           }
-        } else if (target.kind === 'gemini-cli-json') {
+        } else if (target.kind === 'gemini-cli-json' || target.kind === 'qwen-cli-json') {
+          const agentId = target.kind === 'qwen-cli-json' ? 'qwen-code' : 'gemini'
           files = this.collectMatchingFiles(
             target.rootPath,
             (f, name) => name.endsWith('.json') && f.replace(/\\/g, '/').includes('/chats/'),
@@ -648,7 +839,7 @@ export class TokenPulseScanner {
             const hint = basename(f, '.json')
             targetRecords.push(
               ...this.parseCachedFile(f, (c) =>
-                parseGeminiCliChatJson(c, hint, target.environment)
+                parseGeminiCliChatJson(c, hint, target.environment, agentId)
               )
             )
           }
@@ -678,7 +869,8 @@ export class TokenPulseScanner {
               })
             )
           }
-        } else if (target.kind === 'pi-jsonl') {
+        } else if (target.kind === 'pi-jsonl' || target.kind === 'omp-jsonl') {
+          const agentId = target.kind === 'omp-jsonl' ? 'omp' : 'pi'
           files = this.collectMatchingFiles(
             target.rootPath,
             (_f, name) => name.endsWith('.jsonl'),
@@ -686,8 +878,11 @@ export class TokenPulseScanner {
           )
           for (const f of files) {
             const hint = basename(f, '.jsonl')
+            const folderHint = basename(dirname(f))
             targetRecords.push(
-              ...this.parseCachedFile(f, (c) => parsePiSessionJsonl(c, hint, target.environment))
+              ...this.parseCachedFile(f, (c) =>
+                parsePiSessionJsonl(c, hint, target.environment, agentId, folderHint)
+              )
             )
           }
         } else if (
@@ -735,10 +930,15 @@ export class TokenPulseScanner {
 
       const isPrimaryLocal =
         target.environment === 'local' &&
+        !target.id.includes('xdg') &&
         !target.id.includes('archived') &&
         !target.id.includes('storage') &&
+        !target.id.includes('qwen-') &&
+        !target.id.includes('omp-') &&
         !target.id.includes('-cursor') &&
         !target.id.includes('-windsurf') &&
+        !target.id.includes('-vscodium') &&
+        !target.id.includes('-trae') &&
         !target.id.includes('roo-') &&
         !target.id.includes('kilo-')
       if (detectedOnDisk || isPrimaryLocal) {

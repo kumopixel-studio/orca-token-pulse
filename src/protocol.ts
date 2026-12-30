@@ -1,5 +1,5 @@
-// Shared panel <-> worker contract for Token Pulse.
-// Strictly statistical & historical usage/throughput telemetry — no live agent process/running tracking.
+// Shared panel <-> worker contract for Token Pulse v2.2.
+// Purely statistical local metadata telemetry — zero network requests, zero live process tracking.
 
 export type TimeRangeKey = 'today' | '7d' | '30d' | 'all'
 
@@ -21,6 +21,10 @@ export type UsageTurnRecord = {
   source: TelemetrySourceKind
   environment: ExecutionEnvironment
   sessionId: string
+  /** Normalized repository / workspace / bot project name when available, or null. */
+  project: string | null
+  /** True when turn belongs to a subagent / sidechain / child agent session. */
+  isSubagent: boolean
   model: string
   timestampMs: number
   /** End-to-end LLM inference duration in ms (excludes idle human wait & separable tool execution). */
@@ -51,12 +55,20 @@ export type TokenTotals = {
   cacheWriteTokens: number
   outputTokens: number
   reasoningTokens: number
+  /** Ratio 0..1: reasoningTokens / outputTokens. */
+  reasoningShare: number
   /** Actual active consumption (inputTokens + cacheWriteTokens + outputTokens), excluding cache hits. */
   activeTokens: number
+  /** Subset of activeTokens consumed by subagents / child sessions. */
+  subagentActiveTokens: number
   /** Gross tokens including repeated cache hits. */
   totalTokens: number
   /** Ratio 0..1: cachedInputTokens / (inputTokens + cachedInputTokens + cacheWriteTokens). */
   cacheHitRate: number
+  /** Average prompt context size per turn: (input + cachedInput + cacheWrite) / turnCount. */
+  avgContextTokens: number
+  /** Peak single-turn prompt context window size observed in range. */
+  maxContextTokens: number
   turnCount: number
   sessionCount: number
 }
@@ -87,7 +99,14 @@ export type AgentBreakdownRow = {
   avgOutputTokPerSec: number
   p95OutputTokPerSec: number
   peakOutputTokPerSec: number
-  /** Share of activeTokens across all agents in selected range (0..1). */
+  shareRatio: number
+}
+
+export type ProjectBreakdownRow = {
+  project: string
+  agents: string[]
+  totals: TokenTotals
+  avgOutputTokPerSec: number
   shareRatio: number
 }
 
@@ -114,6 +133,14 @@ export type DailyPoint = {
   byAgent: Record<string, number>
 }
 
+export type HourlyBucket = {
+  /** Local hour of day 0..23 */
+  hour: number
+  activeTokens: number
+  outputTokens: number
+  turnCount: number
+}
+
 export type EnvironmentBreakdownRow = {
   environment: ExecutionEnvironment
   label: string
@@ -132,6 +159,7 @@ export type SessionSummaryRow = {
   agentLabel: string
   environment: ExecutionEnvironment
   source: TelemetrySourceKind
+  project: string | null
   model: string
   updatedAtMs: number
   turnCount: number
@@ -139,6 +167,7 @@ export type SessionSummaryRow = {
   totalTokens: number
   outputTokens: number
   cachedInputTokens: number
+  maxContextTokens: number
   avgOutputTokPerSec: number
 }
 
@@ -170,11 +199,13 @@ export type PulseSnapshot = {
   todayTotals: TokenTotals
   throughput: PulseThroughputMetrics
   agents: AgentBreakdownRow[]
+  projects: ProjectBreakdownRow[]
   models: ModelBreakdownRow[]
   daily: DailyPoint[]
+  /** 24 local-hour buckets (0..23) showing coding rhythm across the selected range. */
+  hourly: HourlyBucket[]
   environments: EnvironmentBreakdownRow[]
   recentSessions: SessionSummaryRow[]
-  /** Time-ordered throughput points spanning the selected `range` (bucketed smoothly when >40 turns). */
   rangeSeries: RangeSeriesPoint[]
   sources: SourceAuditItem[]
 }

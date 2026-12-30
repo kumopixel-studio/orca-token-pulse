@@ -2,7 +2,7 @@
 // Never retains prompt text, assistant prose, tool arguments, or file contents.
 
 import type { ExecutionEnvironment, TelemetrySourceKind, UsageTurnRecord } from '../protocol'
-import { formatAgentLabel } from './compliance'
+import { extractProjectName, formatAgentLabel } from './compliance'
 
 const MIN_VALID_DURATION_MS = 150
 const MAX_TURN_DURATION_MS = 300_000
@@ -29,7 +29,7 @@ function toSafeInt(val: unknown): number {
 
 function toTimestampMs(val: unknown): number | null {
   if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-    if (val > 1e15) return Math.floor(val / 1_000_000) // nanoseconds (OTEL timeUnixNano)
+    if (val > 1e15) return Math.floor(val / 1_000_000)
     return val < 10_000_000_000 ? Math.floor(val * 1000) : Math.floor(val)
   }
   if (typeof val === 'string' && val.trim() !== '') {
@@ -66,13 +66,19 @@ function sourceFor(
   return base === 'sqlite' ? 'local-sqlite' : 'local-jsonl'
 }
 
+export type ParseContextHint = {
+  projectHint?: string | null
+  isSubagentHint?: boolean
+}
+
 /**
- * 1. Claude Code JSONL (`~/.claude/projects/**\/*.jsonl`)
+ * 1. Claude Code JSONL (`~/.claude/projects/**\/*.jsonl` & `~/.config/claude/projects/**\/*.jsonl`)
  */
 export function parseClaudeJsonl(
   content: string,
   sessionHint: string,
-  environment: ExecutionEnvironment = 'local'
+  environment: ExecutionEnvironment = 'local',
+  hint: ParseContextHint = {}
 ): UsageTurnRecord[] {
   if (!content) return []
   const lines = content.split('\n')
@@ -80,6 +86,8 @@ export function parseClaudeJsonl(
   type PendingClaudeTurn = {
     key: string
     sessionId: string
+    project: string | null
+    isSubagent: boolean
     model: string
     startMs: number | null
     firstChunkMs: number | null
@@ -94,6 +102,7 @@ export function parseClaudeJsonl(
 
   const turns = new Map<string, PendingClaudeTurn>()
   let lastUserOrToolMs: number | null = null
+  let currentProject: string | null = extractProjectName(hint.projectHint)
   let autoSeq = 0
 
   for (let i = 0; i < lines.length; i++) {
@@ -104,6 +113,11 @@ export function parseClaudeJsonl(
       obj = JSON.parse(raw) as Record<string, unknown>
     } catch {
       continue
+    }
+
+    if (typeof obj.cwd === 'string' && obj.cwd) {
+      const p = extractProjectName(obj.cwd)
+      if (p) currentProject = p
     }
 
     const ts = toTimestampMs(obj.timestamp)
@@ -136,6 +150,7 @@ export function parseClaudeJsonl(
       (typeof obj.model === 'string' && obj.model) ||
       'claude'
 
+    const isSubagent = Boolean(hint.isSubagentHint || obj.isSidechain === true)
     const inputTokens = toSafeInt(usage.input_tokens)
     const cachedInputTokens = toSafeInt(usage.cache_read_input_tokens)
     const cacheWriteTokens = toSafeInt(usage.cache_creation_input_tokens)
@@ -151,6 +166,8 @@ export function parseClaudeJsonl(
       turns.set(reqId, {
         key: reqId,
         sessionId,
+        project: currentProject,
+        isSubagent,
         model,
         startMs: lastUserOrToolMs,
         firstChunkMs: ts,
@@ -168,6 +185,8 @@ export function parseClaudeJsonl(
         if (existing.lastChunkMs === null || ts > existing.lastChunkMs) existing.lastChunkMs = ts
       }
       if (explicitDuration !== null) existing.explicitDurationMs = explicitDuration
+      if (currentProject && !existing.project) existing.project = currentProject
+      if (isSubagent) existing.isSubagent = true
       if (model && model !== 'claude') existing.model = model
       if (
         outputTokens >= existing.outputTokens ||
@@ -206,6 +225,8 @@ export function parseClaudeJsonl(
       source: sourceFor(environment, 'jsonl'),
       environment,
       sessionId: t.sessionId,
+      project: t.project,
+      isSubagent: t.isSubagent,
       model: t.model,
       timestampMs: t.lastChunkMs,
       durationMs,
@@ -240,6 +261,8 @@ export function parseCodexJsonl(
 
   let sessionId = sessionHint
   let currentModel = 'codex'
+  let currentProject: string | null = null
+  let isSubagent = false
   let inferenceStartMs: number | null = null
 
   const primaryRecords: UsageTurnRecord[] = []
@@ -263,8 +286,17 @@ export function parseCodexJsonl(
     const payload = asObj(obj.payload)
     const subType = typeof payload?.type === 'string' ? payload.type : ''
 
-    if (type === 'session_meta' && typeof payload?.id === 'string' && payload.id) {
-      sessionId = payload.id
+    if (typeof payload?.cwd === 'string' && payload.cwd) {
+      const p = extractProjectName(payload.cwd)
+      if (p) currentProject = p
+    }
+
+    if (type === 'session_meta') {
+      if (typeof payload?.id === 'string' && payload.id) sessionId = payload.id
+      const srcObj = asObj(payload?.source)
+      if (payload?.source === 'subagent' || srcObj?.subagent || payload?.parent_thread_id) {
+        isSubagent = true
+      }
       continue
     }
 
@@ -328,6 +360,8 @@ export function parseCodexJsonl(
         source: sourceFor(environment, 'jsonl'),
         environment,
         sessionId,
+        project: currentProject,
+        isSubagent,
         model,
         timestampMs: ts,
         durationMs,
@@ -381,6 +415,8 @@ export function parseCodexJsonl(
         source: sourceFor(environment, 'jsonl'),
         environment,
         sessionId,
+        project: currentProject,
+        isSubagent,
         model: currentModel,
         timestampMs: ts,
         durationMs,
@@ -403,14 +439,12 @@ export function parseCodexJsonl(
 
 /**
  * 3. Antigravity Transcript JSONL (`transcript.jsonl`)
- * Correctly accounts for streaming parallel tool calls: when a `PLANNER_RESPONSE` emits multiple
- * tool calls (e.g. `update_steps` followed by 6 `write_file`s), `steps[i + 1]` starts early mid-stream
- * while `steps[i + toolCount]` marks when the final tool call finished streaming.
  */
 export function parseAntigravityTranscriptJsonl(
   content: string,
   sessionHint: string,
-  environment: ExecutionEnvironment = 'local'
+  environment: ExecutionEnvironment = 'local',
+  hint: ParseContextHint = {}
 ): UsageTurnRecord[] {
   if (!content) return []
   const lines = content.split('\n')
@@ -464,6 +498,9 @@ export function parseAntigravityTranscriptJsonl(
     })
   }
 
+  const resolvedProject = hint.projectHint ?? null
+  const isSubagent = Boolean(hint.isSubagentHint)
+
   const out: UsageTurnRecord[] = []
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i]!
@@ -479,13 +516,11 @@ export function parseAntigravityTranscriptJsonl(
     if (durationMs === null) {
       let targetStep: ParsedStep | null = null
       if (s.toolCount <= 1) {
-        // 1 tool (or legacy fixture without tool_calls array): only valid if immediately followed by GENERIC
         const next = steps[i + 1]
         if (next && next.type === 'GENERIC' && (s.toolCount === 1 || s.outputTokens <= 4000)) {
           targetStep = next
         }
       } else if (!s.hasSlowToolBeforeLast && i + s.toolCount < steps.length) {
-        // Fast parallel file/step batch: last GENERIC step in the batch marks completion of the LLM stream
         let allGeneric = true
         for (let k = 1; k <= s.toolCount; k++) {
           if (steps[i + k]?.type !== 'GENERIC') {
@@ -517,6 +552,8 @@ export function parseAntigravityTranscriptJsonl(
       source: sourceFor(environment, 'jsonl'),
       environment,
       sessionId: sessionHint,
+      project: resolvedProject,
+      isSubagent,
       model: s.model,
       timestampMs: endTimestampMs,
       durationMs,
@@ -535,12 +572,13 @@ export function parseAntigravityTranscriptJsonl(
 }
 
 /**
- * 4. Gemini CLI JSON (`~/.gemini/tmp/<hash>/chats/session-*.json`)
+ * 4. Gemini CLI & Qwen Code JSON (`~/.gemini/tmp/<hash>/chats/session-*.json`, `~/.qwen/tmp/...`)
  */
 export function parseGeminiCliChatJson(
   content: string,
   sessionHint: string,
-  environment: ExecutionEnvironment = 'local'
+  environment: ExecutionEnvironment = 'local',
+  agentId: 'gemini' | 'qwen-code' = 'gemini'
 ): UsageTurnRecord[] {
   if (!content || content.trim()[0] !== '{') return []
   let root: Record<string, unknown>
@@ -551,17 +589,19 @@ export function parseGeminiCliChatJson(
   }
   const sessionId =
     (typeof root.sessionId === 'string' && root.sessionId) || sessionHint
+  const project =
+    typeof root.cwd === 'string' ? extractProjectName(root.cwd) : null
   const messages = Array.isArray(root.messages) ? root.messages : []
   const out: UsageTurnRecord[] = []
-  let prevNonGeminiTs: number | null = null
+  let prevNonModelTs: number | null = null
 
   for (let i = 0; i < messages.length; i++) {
     const msg = asObj(messages[i])
     if (!msg) continue
     const ts = toTimestampMs(msg.timestamp)
     const type = typeof msg.type === 'string' ? msg.type : ''
-    if (type !== 'gemini' && type !== 'assistant' && msg.role !== 'model') {
-      if (ts !== null) prevNonGeminiTs = ts
+    if (type !== 'gemini' && type !== 'qwen' && type !== 'assistant' && msg.role !== 'model') {
+      if (ts !== null) prevNonModelTs = ts
       continue
     }
     const tokens = asObj(msg.tokens)
@@ -582,17 +622,19 @@ export function parseGeminiCliChatJson(
     if (totalTokens <= 0) continue
 
     const model =
-      (typeof msg.model === 'string' && msg.model) || 'gemini-cli'
+      (typeof msg.model === 'string' && msg.model) || agentId
     const durationMs =
-      prevNonGeminiTs !== null ? boundedDuration(ts - prevNonGeminiTs) : null
+      prevNonModelTs !== null ? boundedDuration(ts - prevNonModelTs) : null
 
     out.push({
-      id: `gemini:${sessionId}:${typeof msg.id === 'string' ? msg.id : i}`,
-      agent: 'gemini',
-      agentLabel: formatAgentLabel('gemini'),
+      id: `${agentId}:${sessionId}:${typeof msg.id === 'string' ? msg.id : i}`,
+      agent: agentId,
+      agentLabel: formatAgentLabel(agentId),
       source: sourceFor(environment, 'json'),
       environment,
       sessionId,
+      project,
+      isSubagent: false,
       model,
       timestampMs: ts,
       durationMs,
@@ -616,6 +658,8 @@ export type OpenCodeMessageRow = {
   time_created: number
   time_updated: number
   data: string
+  directory?: string | null
+  parent_id?: string | null
 }
 
 /**
@@ -661,6 +705,14 @@ export function parseOpenCodeMessageRow(
     }
   }
 
+  const pathObj = asObj(data.path)
+  const dirStr =
+    row.directory ??
+    (typeof pathObj?.cwd === 'string' ? pathObj.cwd : null) ??
+    (typeof pathObj?.root === 'string' ? pathObj.root : null)
+  const project = extractProjectName(dirStr)
+  const isSubagent = Boolean(row.parent_id)
+
   const timeObj = asObj(data.time)
   const createdMs = toTimestampMs(timeObj?.created) ?? toTimestampMs(row.time_created)
   const firstTokenMs = toTimestampMs(timeObj?.firstToken)
@@ -690,6 +742,8 @@ export function parseOpenCodeMessageRow(
     source: sourceFor(environment, fromSqlite ? 'sqlite' : 'json'),
     environment,
     sessionId: row.session_id || 'opencode-session',
+    project,
+    isSubagent,
     model,
     timestampMs: completedMs,
     durationMs,
@@ -706,17 +760,20 @@ export function parseOpenCodeMessageRow(
 }
 
 /**
- * 6. Pi / Oh-My-Pi Agent JSONL (`~/.pi/agent/sessions/**\/*.jsonl`)
+ * 6. Pi / Oh-My-Pi Agent JSONL (`~/.pi/agent/sessions/**\/*.jsonl`, `~/.omp/agent/sessions/**\/*.jsonl`)
  */
 export function parsePiSessionJsonl(
   content: string,
   sessionHint: string,
-  environment: ExecutionEnvironment = 'local'
+  environment: ExecutionEnvironment = 'local',
+  agentId: 'pi' | 'omp' = 'pi',
+  folderHint?: string | null
 ): UsageTurnRecord[] {
   if (!content) return []
   const lines = content.split('\n')
   const out: UsageTurnRecord[] = []
   let sessionId = sessionHint
+  let currentProject: string | null = extractProjectName(folderHint)
   let lastTurnTriggerMs: number | null = null
 
   for (let i = 0; i < lines.length; i++) {
@@ -729,8 +786,12 @@ export function parsePiSessionJsonl(
       continue
     }
 
-    if (obj.type === 'session' && typeof obj.id === 'string' && obj.id) {
-      sessionId = obj.id
+    if (obj.type === 'session') {
+      if (typeof obj.id === 'string' && obj.id) sessionId = obj.id
+      if (typeof obj.cwd === 'string' && obj.cwd) {
+        const p = extractProjectName(obj.cwd)
+        if (p) currentProject = p
+      }
       continue
     }
 
@@ -758,17 +819,19 @@ export function parsePiSessionJsonl(
     if (totalTokens <= 0) continue
 
     const model =
-      (typeof msg?.model === 'string' && msg.model) || 'pi-model'
+      (typeof msg?.model === 'string' && msg.model) || `${agentId}-model`
     const durationMs =
       lastTurnTriggerMs !== null ? boundedDuration(ts - lastTurnTriggerMs) : null
 
     out.push({
-      id: `pi:${sessionId}:${typeof obj.id === 'string' ? obj.id : i}`,
-      agent: 'pi',
-      agentLabel: formatAgentLabel('pi'),
+      id: `${agentId}:${sessionId}:${typeof obj.id === 'string' ? obj.id : i}`,
+      agent: agentId,
+      agentLabel: formatAgentLabel(agentId),
       source: sourceFor(environment, 'jsonl'),
       environment,
       sessionId,
+      project: currentProject,
+      isSubagent: false,
       model,
       timestampMs: ts,
       durationMs,
@@ -848,6 +911,8 @@ export function parseClineUiMessagesJson(
       source: sourceFor(environment, 'json'),
       environment,
       sessionId: sessionHint,
+      project: null,
+      isSubagent: false,
       model,
       timestampMs: endTs,
       durationMs,
@@ -923,6 +988,12 @@ export function parseOtelOrGenericJsonl(
       (typeof attrs['gen_ai.request.model'] === 'string' && attrs['gen_ai.request.model']) ||
       (typeof attrs.model === 'string' && attrs.model) ||
       'otel-model'
+    const project =
+      typeof attrs.cwd === 'string'
+        ? extractProjectName(attrs.cwd)
+        : typeof attrs.project === 'string'
+          ? attrs.project
+          : null
     const durationMs = boundedDuration(
       typeof attrs.duration_ms === 'number'
         ? attrs.duration_ms
@@ -940,6 +1011,8 @@ export function parseOtelOrGenericJsonl(
       sessionId:
         (typeof attrs['gen_ai.conversation.id'] === 'string' && attrs['gen_ai.conversation.id']) ||
         sessionHint,
+      project,
+      isSubagent: false,
       model,
       timestampMs: ts,
       durationMs,
